@@ -16,7 +16,7 @@ import streamlit as st
 # SPOT GRID RESEARCH PRO — ADAPTIVE ENGINE
 # =========================================================
 
-APP_VERSION = "3.0"
+APP_VERSION = "3.1"
 
 COINBASE_API = "https://api.exchange.coinbase.com"
 COINGECKO_API = "https://api.coingecko.com/api/v3"
@@ -33,7 +33,7 @@ MAX_GRIDS = 30
 
 SESSION = requests.Session()
 SESSION.headers.update({
-    "User-Agent": "SpotGridResearchPRO/3.0",
+    "User-Agent": "SpotGridResearchPRO/3.1",
     "Accept": "application/json"
 })
 
@@ -53,10 +53,13 @@ def request_json(url: str, params: dict | None = None) -> Any:
             params=params,
             timeout=TIMEOUT
         )
+
         response.raise_for_status()
+
         return response.json()
 
     except requests.RequestException as exc:
+
         detail = ""
 
         if getattr(exc, "response", None) is not None:
@@ -70,12 +73,14 @@ def request_json(url: str, params: dict | None = None) -> Any:
         ) from exc
 
     except ValueError as exc:
+
         raise MarketDataError(
             "المصدر رجّع JSON غير صالح"
         ) from exc
 
 
 def cb_get(path: str, params: dict | None = None) -> Any:
+
     return request_json(
         COINBASE_API + path,
         params
@@ -122,6 +127,7 @@ def get_global_top_coins(limit: int = 100) -> pd.DataFrame:
     ]
 
     for col in columns:
+
         if col not in df.columns:
             df[col] = np.nan
 
@@ -132,6 +138,8 @@ def get_global_top_coins(limit: int = 100) -> pd.DataFrame:
         .astype(str)
         .str.upper()
     )
+
+    df["id"] = df["id"].astype(str)
 
     return df
 
@@ -144,6 +152,7 @@ def get_global_top_coins(limit: int = 100) -> pd.DataFrame:
 def get_coinbase_products() -> pd.DataFrame:
 
     data = cb_get("/products")
+
     df = pd.DataFrame(data)
 
     required = {
@@ -154,6 +163,7 @@ def get_coinbase_products() -> pd.DataFrame:
     }
 
     if df.empty or not required.issubset(df.columns):
+
         raise MarketDataError(
             "تعذر قراءة قائمة أزواج Coinbase"
         )
@@ -164,14 +174,35 @@ def get_coinbase_products() -> pd.DataFrame:
         .str.upper()
     )
 
+    df["quote_currency"] = (
+        df["quote_currency"]
+        .astype(str)
+        .str.upper()
+    )
+
+    df["status"] = (
+        df["status"]
+        .astype(str)
+        .str.lower()
+    )
+
     df = df[
         (df["quote_currency"] == "USD")
         & (df["status"] == "online")
         & (~df["base_currency"].isin(STABLES))
     ].copy()
 
-    return df.sort_values("id").reset_index(drop=True)
+    df = df.drop_duplicates("id")
 
+    return (
+        df.sort_values("id")
+        .reset_index(drop=True)
+    )
+
+
+# =========================================================
+# FIXED COIN MATCHING
+# =========================================================
 
 def match_global_coins(
     global_coins: pd.DataFrame,
@@ -181,34 +212,87 @@ def match_global_coins(
     coins = global_coins.copy()
     pairs = products.copy()
 
+    if coins.empty:
+        return pd.DataFrame()
+
+    if pairs.empty:
+        return pd.DataFrame()
+
+    required_coins = {
+        "id", "symbol", "name"
+    }
+
+    required_pairs = {
+        "id", "base_currency"
+    }
+
+    if not required_coins.issubset(coins.columns):
+
+        raise MarketDataError(
+            "بيانات CoinGecko لا تحتوي على الأعمدة المطلوبة"
+        )
+
+    if not required_pairs.issubset(pairs.columns):
+
+        raise MarketDataError(
+            "بيانات Coinbase لا تحتوي على الأعمدة المطلوبة"
+        )
+
+    # الاحتفاظ بمعرف CoinGecko بشكل مستقل.
+    coins = coins.rename(
+        columns={"id": "coingecko_id"}
+    )
+
+    # الاحتفاظ بمعرف زوج Coinbase بشكل مستقل.
+    pairs = pairs.rename(
+        columns={"id": "product_id"}
+    )
+
     coins["symbol"] = (
         coins["symbol"]
         .astype(str)
         .str.upper()
+        .str.strip()
     )
 
     pairs["base_currency"] = (
         pairs["base_currency"]
         .astype(str)
         .str.upper()
+        .str.strip()
     )
 
-    # المطابقة بالرمز وحده قد تلتبس بين عملات مختلفة.
-    # نحتفظ بمعلومات CoinGecko لتسهيل مراجعة الهوية.
+    pairs["product_id"] = (
+        pairs["product_id"]
+        .astype(str)
+        .str.upper()
+        .str.strip()
+    )
 
     merged = coins.merge(
-        pairs[["id", "base_currency"]],
+        pairs[
+            ["product_id", "base_currency"]
+        ],
         left_on="symbol",
         right_on="base_currency",
         how="inner"
     )
 
-    return (
-        merged
-        .drop_duplicates("id")
-        .sort_values("market_cap_rank")
-        .reset_index(drop=True)
+    if merged.empty:
+        return pd.DataFrame()
+
+    merged = merged.drop_duplicates(
+        subset=["product_id"]
     )
+
+    if "market_cap_rank" in merged.columns:
+
+        merged = merged.sort_values(
+            "market_cap_rank",
+            na_position="last"
+        )
+
+    return merged.reset_index(drop=True)
 
 
 # =========================================================
@@ -227,10 +311,17 @@ def fetch_candles(
         3600, 21600, 86400
     }
 
+    granularity = int(granularity)
+    days = int(days)
+
     if granularity not in allowed:
+
         raise ValueError(
             "الفريم الزمني غير مدعوم"
         )
+
+    if days <= 0:
+        raise ValueError("الفترة التاريخية غير صالحة")
 
     now = int(time.time())
 
@@ -246,10 +337,10 @@ def fetch_candles(
     start = now - requested * granularity
 
     frames = []
-    cursor = start
-    api_requests = 0
 
-    # Coinbase يسمح بحد أقصى 300 شمعة للطلب.
+    cursor = start
+
+    api_requests = 0
 
     while cursor < now:
 
@@ -292,9 +383,11 @@ def fetch_candles(
             frames.append(part)
 
         cursor = end
+
         time.sleep(0.08)
 
     if not frames:
+
         raise MarketDataError(
             f"لا توجد شموع للزوج {product_id}"
         )
@@ -308,6 +401,7 @@ def fetch_candles(
         df
         .drop_duplicates("epoch")
         .sort_values("epoch")
+        .reset_index(drop=True)
     )
 
     for col in [
@@ -318,6 +412,7 @@ def fetch_candles(
         "close",
         "volume"
     ]:
+
         df[col] = pd.to_numeric(
             df[col],
             errors="coerce"
@@ -345,8 +440,16 @@ def fetch_candles(
         (df["low"] > 0)
         & (df["high"] > 0)
         & (df["close"] > 0)
+        & (df["open"] > 0)
         & (df["volume"] >= 0)
+        & (df["high"] >= df["low"])
     ].copy()
+
+    df = (
+        df.drop_duplicates("time")
+        .sort_values("time")
+        .reset_index(drop=True)
+    )
 
     source_rows = len(df)
 
@@ -361,9 +464,13 @@ def fetch_candles(
             + pd.Timedelta(seconds=granularity)
             > pd.Timestamp.now(tz="UTC")
         ):
+
             df = df.iloc[:-1].copy()
 
+    df = df.reset_index(drop=True)
+
     if len(df) < 80:
+
         raise MarketDataError(
             f"الشموع المكتملة المتاحة {len(df)} فقط؛ "
             "الحد الأدنى 80"
@@ -398,7 +505,7 @@ def fetch_candles(
         "last_candle": df["time"].iloc[-1].isoformat()
     }
 
-    return df.reset_index(drop=True), meta
+    return df, meta
 
 
 # =========================================================
@@ -436,6 +543,7 @@ def wilder(
     for idx in values.index:
 
         if idx == first_index:
+
             started = True
             continue
 
@@ -468,6 +576,7 @@ def add_indicators(
     x = df.copy()
 
     close = x["close"]
+
     delta = close.diff()
 
     gain = delta.clip(lower=0)
@@ -598,6 +707,12 @@ def swing_levels(
 
     x = df.tail(300).reset_index(drop=True)
 
+    if len(x) < 2 * window + 1:
+
+        raise MarketDataError(
+            "بيانات غير كافية لحساب الدعم والمقاومة"
+        )
+
     highs = x["high"].to_numpy()
     lows = x["low"].to_numpy()
 
@@ -612,11 +727,13 @@ def swing_levels(
         if highs[i] >= np.max(
             highs[i-window:i+window+1]
         ):
+
             peaks.append(float(highs[i]))
 
         if lows[i] <= np.min(
             lows[i-window:i+window+1]
         ):
+
             troughs.append(float(lows[i]))
 
     price = float(x["close"].iloc[-1])
@@ -644,12 +761,14 @@ def swing_levels(
     )
 
     if not 0 < support < price:
+
         support = min(
             float(x["low"].tail(30).min()),
             price * 0.97
         )
 
     if resistance <= price:
+
         resistance = max(
             float(x["high"].tail(30).max()),
             price * 1.03
@@ -667,6 +786,7 @@ def classify_trend(
 ) -> tuple[str, int]:
 
     r = df.iloc[-1]
+
     score = 0
 
     if pd.notna(r.ema200) and r.close > r.ema200:
@@ -746,6 +866,7 @@ def get_order_book(product_id: str) -> dict:
 def liquidity_snapshot(product_id: str) -> dict:
 
     ticker = get_ticker(product_id)
+
     book = get_order_book(product_id)
 
     bid = float(ticker.get("bid") or 0)
@@ -759,6 +880,7 @@ def liquidity_snapshot(product_id: str) -> dict:
         midpoint = (bid + ask) / 2
 
         if midpoint > 0:
+
             spread_pct = (
                 (ask - bid) / midpoint
             ) * 100
@@ -766,17 +888,30 @@ def liquidity_snapshot(product_id: str) -> dict:
     bids = book.get("bids", [])[:20]
     asks = book.get("asks", [])[:20]
 
-    bid_depth = sum(
-        float(level[0]) * float(level[1])
-        for level in bids
-        if len(level) >= 2
-    )
+    def calculate_depth(levels):
 
-    ask_depth = sum(
-        float(level[0]) * float(level[1])
-        for level in asks
-        if len(level) >= 2
-    )
+        total = 0.0
+
+        for level in levels:
+
+            try:
+
+                if len(level) < 2:
+                    continue
+
+                price = float(level[0])
+                quantity = float(level[1])
+
+                if price > 0 and quantity > 0:
+                    total += price * quantity
+
+            except (TypeError, ValueError):
+                continue
+
+        return total
+
+    bid_depth = calculate_depth(bids)
+    ask_depth = calculate_depth(asks)
 
     return {
         "last": last,
@@ -804,9 +939,8 @@ def adaptive_grid_count(
     max_grids: int = MAX_GRIDS
 ) -> dict:
 
-    if not (
-        0 < lower < price < upper
-    ):
+    if not (0 < lower < price < upper):
+
         raise ValueError(
             "نطاق الشبكة غير صالح"
         )
@@ -815,16 +949,23 @@ def adaptive_grid_count(
         0 <= fee < 0.1
         and 0 <= slippage < 0.1
     ):
+
         raise ValueError(
             "الرسوم أو الانزلاق غير صالح"
         )
 
     if not np.isfinite(atr_pct) or atr_pct <= 0:
+
         raise ValueError(
             "بيانات ATR غير كافية لتحديد عدد الشبكات"
         )
 
-    # تكلفة دورة شراء وبيع تقريبية كنسبة مئوية.
+    if min_grids < 1 or max_grids < min_grids:
+
+        raise ValueError(
+            "حدود عدد الشبكات غير صالحة"
+        )
+
     cost_pct = (
         (
             (1 + fee) * (1 + slippage)
@@ -832,14 +973,11 @@ def adaptive_grid_count(
         ) - 1
     ) * 100
 
-    # هامش إضافي فوق تكلفة التداول.
     safety_margin = max(
         0.20,
         cost_pct * 0.25
     )
 
-    # الهدف الأساسي للمسافة يتكيف مع ATR.
-    # كلما زاد ATR زادت المسافة المستهدفة.
     volatility_spacing = atr_pct * 0.80
 
     target_spacing_pct = max(
@@ -848,7 +986,6 @@ def adaptive_grid_count(
         0.50
     )
 
-    # حد أقصى للمسافة المستهدفة لتجنب شبكة شديدة التباعد.
     target_spacing_pct = min(
         target_spacing_pct,
         5.0
@@ -888,7 +1025,6 @@ def adaptive_grid_count(
         levels[1] / levels[0] - 1
     ) * 100
 
-    # هل المسافة الفعلية تغطي التكلفة؟
     economic = actual_spacing_pct > cost_pct
 
     return {
@@ -917,6 +1053,12 @@ def calculate_grid(
     slippage: float,
     cash_pct: float
 ) -> dict:
+
+    if capital <= 0:
+        raise ValueError("رأس المال غير صالح")
+
+    if not 0 < cash_pct < 100:
+        raise ValueError("نسبة النقد غير صالحة")
 
     adaptive = adaptive_grid_count(
         lower=lower,
@@ -951,6 +1093,7 @@ def calculate_grid(
     ) * 100
 
     cash_budget = capital * cash_pct / 100
+
     asset_budget = capital - cash_budget
 
     buy_levels = max(
@@ -1019,6 +1162,9 @@ def analyze(
 
     candle_price = float(r.close)
 
+    if candle_price <= 0:
+        raise MarketDataError("سعر الشمعة غير صالح")
+
     liquidity = liquidity_snapshot(
         product_id
     )
@@ -1051,6 +1197,7 @@ def analyze(
     )
 
     if not np.isfinite(atr_pct) or atr_pct <= 0:
+
         raise MarketDataError(
             "ATR غير صالح لحساب الشبكة التكيفية"
         )
@@ -1082,6 +1229,7 @@ def analyze(
     )
 
     score = technical_score
+
     warnings = []
 
     if estimated_volume < min_volume:
@@ -1187,6 +1335,7 @@ def analyze(
             and spread > max_spread * 2
         )
     ):
+
         mode = "NO_TRADE"
 
     return {
@@ -1238,39 +1387,63 @@ def make_scan_table(
     for r in results:
 
         market = r.get("market", {})
+
         grid = r.get("grid", {})
+
         adaptive = grid.get("adaptive", {})
 
         rows.append({
+
             "Pair": r.get("symbol"),
+
             "Mode": r.get("mode"),
+
             "Score": r.get("score"),
+
             "Trend": r.get("trend"),
+
             "Global Rank": market.get("market_cap_rank"),
+
             "Market Cap USD": market.get("market_cap"),
+
             "CoinGecko Volume USD": market.get("total_volume"),
+
             "Price USD": r.get("price"),
+
             "Estimated 24h Candle Volume USD": r.get("volume_24h_est"),
+
             "Spread %": r.get("spread_pct"),
+
             "Depth USD": r.get("total_depth_usd"),
+
             "RSI": r.get("rsi"),
+
             "ADX": r.get("adx"),
+
             "ATR %": r.get("atr_pct"),
+
             "Grid Count Auto": grid.get("grids"),
+
             "Grid Spacing %": grid.get("spacing_pct"),
+
             "Target Spacing %": adaptive.get("target_spacing_pct"),
+
             "Grid Lower": r.get("lower"),
+
             "Grid Upper": r.get("upper"),
+
             "Net Cycle % Est.": grid.get("net_grid_pct_est"),
+
             "Warnings": " | ".join(r.get("warnings", []))
         })
 
     if not rows:
         return pd.DataFrame()
 
+    df = pd.DataFrame(rows)
+
     return (
-        pd.DataFrame(rows)
-        .sort_values(
+        df.sort_values(
             ["Score", "Global Rank"],
             ascending=[False, True],
             na_position="last"
@@ -1325,6 +1498,7 @@ def show_result(r: dict) -> None:
     )
 
     g = r["grid"]
+
     adaptive = g["adaptive"]
 
     st.subheader(
@@ -1378,6 +1552,7 @@ def show_result(r: dict) -> None:
     )
 
     if r["warnings"]:
+
         st.warning(
             " | ".join(r["warnings"])
         )
@@ -1394,15 +1569,21 @@ def coin_intelligence(r: dict) -> None:
     )
 
     market = r["market"]
+
     df = r["dataframe"]
+
     meta = r["candle_meta"]
+
     grid = r["grid"]
 
     a, b, c, d = st.columns(4)
 
     rank = market.get("market_cap_rank")
+
     market_cap = market.get("market_cap")
+
     market_volume = market.get("total_volume")
+
     change = market.get("price_change_percentage_24h")
 
     a.metric(
@@ -1430,52 +1611,89 @@ def coin_intelligence(r: dict) -> None:
     st.markdown("### بيانات العملة")
 
     st.json({
+
+        "CoinGecko ID": market.get("coingecko_id"),
+
         "CoinGecko Name": market.get("name"),
+
         "CoinGecko Symbol": market.get("symbol"),
+
         "Coinbase Pair": r["symbol"],
+
         "Current Price USD": r["price"],
+
         "Last Candle Close": r["candle_close"],
+
         "Support": r["support"],
+
         "Resistance": r["resistance"],
+
         "Grid Lower": r["lower"],
+
         "Grid Upper": r["upper"]
+
     })
 
     st.markdown("### المؤشرات")
 
     st.json({
+
         "EMA20": r["ema20"],
+
         "EMA50": r["ema50"],
+
         "EMA200": r["ema200"],
+
         "RSI14": r["rsi"],
+
         "MACD": r["macd"],
+
         "ADX14": r["adx"],
+
         "ATR Percent": r["atr_pct"]
+
     })
 
     st.markdown("### السيولة")
 
     st.json({
+
         "Estimated 24h Volume USD": r["volume_24h_est"],
+
         "Bid": r["bid"],
+
         "Ask": r["ask"],
+
         "Spread Percent": r["spread_pct"],
+
         "Bid Depth USD": r["bid_depth_usd"],
+
         "Ask Depth USD": r["ask_depth_usd"],
+
         "Total Depth USD": r["total_depth_usd"]
+
     })
 
     st.markdown("### إعدادات الشبكة التكيفية")
 
     st.json({
+
         "Automatic Grid Count": grid["grids"],
+
         "Actual Spacing Percent": grid["spacing_pct"],
+
         "Target Spacing Percent": grid["adaptive"]["target_spacing_pct"],
+
         "Trading Cost Percent": grid["adaptive"]["cost_pct"],
+
         "Net Cycle Estimate Percent": grid["net_grid_pct_est"],
+
         "Cash Budget USD": grid["cash_budget_usd"],
+
         "Asset Budget USD": grid["asset_budget_usd"],
+
         "Estimated Asset Units": grid["asset_units_est"]
+
     })
 
     st.divider()
@@ -1553,7 +1771,8 @@ def main():
     )
 
     st.caption(
-        "Adaptive Spot Grid — تحليل فقط، دون تنفيذ صفقات."
+        f"Version {APP_VERSION} | Adaptive Spot Grid "
+        "— تحليل فقط، دون تنفيذ صفقات."
     )
 
     with st.sidebar:
@@ -1693,18 +1912,31 @@ def main():
                 if matched.empty:
 
                     st.error(
-                        "لا توجد أزواج مطابقة."
+                        "لا توجد أزواج مطابقة بين CoinGecko وCoinbase USD."
                     )
 
                 else:
 
+                    total_available = len(matched)
+
+                    scan_count = min(
+                        scan_limit,
+                        total_available
+                    )
+
                     matched = matched.head(
-                        scan_limit
+                        scan_count
+                    ).copy()
+
+                    st.info(
+                        f"الأزواج المطابقة: {total_available} "
+                        f"| الأزواج المختارة للفحص: {scan_count}"
                     )
 
                     results = []
 
                     progress = st.progress(0)
+
                     status = st.empty()
 
                     for i, (_, row) in enumerate(
@@ -1712,26 +1944,41 @@ def main():
                         start=1
                     ):
 
-                        pair = row["id"]
+                        # معرف Coinbase الصحيح
+                        pair = str(
+                            row["product_id"]
+                        ).strip().upper()
 
                         status.write(
-                            f"تحليل {pair} — {i}/{len(matched)}"
+                            f"تحليل {pair} — {i}/{scan_count}"
                         )
 
                         try:
 
                             result = analyze(
+
                                 product_id=pair,
+
                                 market_row=row.to_dict(),
+
                                 days=days,
+
                                 granularity=granularity,
+
                                 capital=capital,
+
                                 fee=fee,
+
                                 slippage=slippage,
+
                                 cash_pct=cash_pct,
+
                                 min_volume=min_volume,
+
                                 max_spread=max_spread,
+
                                 min_depth=min_depth
+
                             )
 
                             results.append(result)
@@ -1739,25 +1986,45 @@ def main():
                         except Exception as exc:
 
                             results.append({
+
                                 "symbol": pair,
+
                                 "mode": "ERROR",
+
                                 "score": 0,
+
                                 "trend": "غير متاح",
+
                                 "warnings": [str(exc)],
+
                                 "market": row.to_dict()
+
                             })
 
                         progress.progress(
-                            i / len(matched)
+                            int(i / scan_count * 100)
                         )
 
                     status.empty()
+
                     progress.empty()
 
                     st.session_state["scan_results"] = results
 
                     st.session_state["scan_table"] = (
                         make_scan_table(results)
+                    )
+
+                    successful = sum(
+                        1 for r in results
+                        if r.get("mode") != "ERROR"
+                    )
+
+                    failed = len(results) - successful
+
+                    st.success(
+                        f"انتهى الفحص: {successful} ناجح "
+                        f"| {failed} فشل"
                     )
 
             except Exception as exc:
@@ -1780,16 +2047,22 @@ def main():
 
             st.download_button(
                 "تحميل نتائج الفحص CSV",
+
                 st.session_state["scan_table"]
                 .to_csv(index=False)
                 .encode("utf-8-sig"),
+
                 "spot_grid_scan.csv",
+
                 "text/csv"
             )
 
             candidates = [
+
                 r for r in st.session_state["scan_results"]
+
                 if r.get("mode") not in ("ERROR", "NO_TRADE")
+
             ]
 
             if candidates:
@@ -1855,12 +2128,21 @@ def main():
                     base = pair.split("-")[0]
 
                     manual_market = {
+
+                        "coingecko_id": None,
+
                         "name": base,
+
                         "symbol": base.lower(),
+
                         "market_cap_rank": np.nan,
+
                         "market_cap": np.nan,
+
                         "total_volume": np.nan,
+
                         "price_change_percentage_24h": np.nan
+
                     }
 
                     with st.spinner(
@@ -1868,17 +2150,29 @@ def main():
                     ):
 
                         result = analyze(
+
                             product_id=pair,
+
                             market_row=manual_market,
+
                             days=days,
+
                             granularity=granularity,
+
                             capital=capital,
+
                             fee=fee,
+
                             slippage=slippage,
+
                             cash_pct=cash_pct,
+
                             min_volume=min_volume,
+
                             max_spread=max_spread,
+
                             min_depth=min_depth
+
                         )
 
                     st.session_state[
@@ -1926,4 +2220,5 @@ def main():
 
 
 if __name__ == "__main__":
+
     main()
