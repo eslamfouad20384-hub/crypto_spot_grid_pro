@@ -278,24 +278,32 @@ def fetch_candles(product_id: str, granularity: int = 3600, days: int = 180) -> 
     return df, meta
 
 
-def validate_contiguous(df: pd.DataFrame, granularity: int, max_gap_ratio: float = 0.0) -> dict:
-    """Validate ordered, unique, epoch-aligned candles with an explicit gap budget."""
+def validate_contiguous(df: pd.DataFrame, granularity: int, max_gap_ratio: float = 0.01,
+                        max_consecutive_missing: int = 2) -> dict:
+    """Validate ordering/alignment; tolerate sparse API omissions but reject long outages."""
+    base = {"valid": False, "missing": 0, "coverage": 0.0, "aligned": False,
+            "ordered_unique": False, "max_consecutive_missing": 0}
     if granularity <= 0 or df.empty or len(df) < 2 or "time" not in df:
-        return {"valid": False, "missing": 0, "coverage": 0.0, "aligned": False}
+        return base
     times = pd.to_datetime(df["time"], utc=True, errors="coerce")
     if times.isna().any():
-        return {"valid": False, "missing": 0, "coverage": 0.0, "aligned": False}
+        return base
     epoch = times.astype("int64") // 1_000_000_000
     aligned = bool((epoch % int(granularity) == 0).all())
     ordered_unique = bool(times.is_monotonic_increasing and not times.duplicated().any())
     diffs = times.diff().dt.total_seconds().dropna()
-    missing = int(np.maximum(0, np.round(diffs / granularity) - 1).sum())
+    slots = np.maximum(1, np.rint(diffs.to_numpy(dtype=float) / granularity).astype(int))
+    missing_by_gap = np.maximum(0, slots - 1)
+    missing = int(missing_by_gap.sum())
+    max_run = int(missing_by_gap.max()) if len(missing_by_gap) else 0
     expected = int((times.iloc[-1] - times.iloc[0]).total_seconds() / granularity) + 1
     coverage = len(times) / max(expected, 1)
-    regular = bool((diffs == granularity).all())
-    valid = aligned and ordered_unique and regular and coverage >= 1 - max_gap_ratio
-    return {"valid": valid, "missing": missing, "coverage": float(coverage),
-            "aligned": aligned, "ordered_unique": ordered_unique}
+    within_budget = missing <= max(2, int(np.ceil(expected * max_gap_ratio)))
+    valid = (aligned and ordered_unique and bool((diffs > 0).all()) and within_budget and
+             max_run <= int(max_consecutive_missing) and coverage >= 1 - max_gap_ratio)
+    return {"valid": bool(valid), "missing": missing, "coverage": float(coverage),
+            "aligned": aligned, "ordered_unique": ordered_unique,
+            "max_consecutive_missing": max_run}
 
 
 def resample_ohlcv(df: pd.DataFrame, rule: str) -> pd.DataFrame:
@@ -419,7 +427,12 @@ def classify_trend(df: pd.DataFrame) -> tuple[str, int]:
 def _tf_snapshot(df: pd.DataFrame, granularity: int) -> dict:
     quality = validate_contiguous(df, granularity)
     if not quality["valid"]:
-        raise MarketDataError(f"شموع غير منتظمة: {quality['missing']} فجوة، التغطية {quality['coverage']:.1%}، محاذاة الوقت: {quality.get('aligned')}")
+        raise MarketDataError(
+            f"جودة الشموع خارج حدود السماح: {quality['missing']} فجوة، "
+            f"التغطية {quality['coverage']:.1%}، أكبر فجوة متتالية "
+            f"{quality.get('max_consecutive_missing', 0)}، "
+            f"محاذاة الوقت: {quality.get('aligned')}"
+        )
     latest_age = (pd.Timestamp.now(tz="UTC") - pd.to_datetime(df.time.iloc[-1], utc=True)).total_seconds()
     if not valid_number(latest_age) or latest_age < -30 or latest_age > 2 * granularity:
         raise MarketDataError(f"آخر شمعة قديمة أو مستقبلية؛ عمرها {latest_age:.0f} ثانية")
