@@ -11,7 +11,7 @@ import pandas as pd
 import requests
 import streamlit as st
 
-APP_VERSION = "4.4"
+APP_VERSION = "4.5"
 COINBASE_API = "https://api.exchange.coinbase.com"
 COINGECKO_API = "https://api.coingecko.com/api/v3"
 TIMEOUT = 18
@@ -24,7 +24,7 @@ MIN_REQUEST_INTERVAL = 0.15  # shared pacing across Coinbase and CoinGecko reque
 SESSION.headers.update({"User-Agent": f"SpotGridResearchPRO/{APP_VERSION}", "Accept": "application/json"})
 
 TIMEFRAMES = {
-    "15m": {"granularity": 900, "days": 14, "weight": 0.15, "minimum": 80},
+    "15m": {"granularity": 900, "days": 14, "weight": 0.0, "minimum": 80},  # display-only alias of 1h; never fetched
     "1h": {"granularity": 3600, "days": 60, "weight": 0.25, "minimum": 80},
     "4h": {"granularity": 14400, "days": 180, "weight": 0.30, "minimum": 80},
     "1d": {"granularity": 86400, "days": 365, "weight": 0.30, "minimum": 80},
@@ -678,7 +678,7 @@ def classify_market_regime(tfs: dict) -> dict:
     missing = [n for n in required if n not in tfs]
     if missing:
         raise MarketDataError("فريمات أساسية مفقودة: " + ", ".join(missing))
-    names = [n for n in TIMEFRAMES if n in tfs]
+    names = [n for n in TIMEFRAMES if n in tfs and TIMEFRAMES[n]["weight"] > 0]
     weight_sum = sum(TIMEFRAMES[n]["weight"] for n in names)
     weighted = sum((1 if tfs[n]["trend"] == "صاعد" else -1 if tfs[n]["trend"] == "هابط" else 0)
                    * TIMEFRAMES[n]["weight"] for n in names) / weight_sum
@@ -695,8 +695,8 @@ def classify_market_regime(tfs: dict) -> dict:
         regime = "NORMAL"
     else:
         regime = "WEAK"
-    timing = tfs.get("15m", {}).get("trend", "غير متاح")
-    timing_available = "15m" in tfs
+    timing = tfs.get("1h", {}).get("trend", "غير متاح")
+    timing_available = "1h" in tfs
     buy_allowed = (timing_available and regime in ("STRONG", "NORMAL") and four["trend"] != "هابط"
                    and daily["trend"] != "هابط" and timing != "هابط")
     return {"regime": regime, "weighted_direction": weighted, "bullish_weight": bullish,
@@ -785,7 +785,14 @@ def fetch_multi_timeframes(product_id: str) -> tuple[dict, dict]:
                            completed_candles=len(four), analysis_window_days=180)
     except Exception as exc:
         errors["4h"] = str(exc)
-    for name in ("15m", "1d"):
+    # Do not request 15m from Coinbase. True 15m OHLCV cannot be reconstructed
+    # from hourly candles, so use the already-loaded 1h snapshot as a clearly
+    # labeled timing proxy. This avoids fabricated intrahour prices.
+    if "1h" in snapshots:
+        snapshots["15m"] = dict(snapshots["1h"], proxy_timeframe="1h", is_true_15m=False)
+        metas["15m"] = {"available": True, "derived_from": "1h",
+                        "note": "بديل توقيت من بيانات 1h؛ ليس فريم 15m حقيقيًا ولا توجد شموع ربع ساعة مستقلة"}
+    for name in ("1d",):
         try:
             raw, meta = fetch_timeframe(product_id, name)
             snapshots[name] = _tf_snapshot(raw, TIMEFRAMES[name]["granularity"])
@@ -842,7 +849,7 @@ def analyze(product_id: str, market_row: dict, capital: float, fee: float, slipp
     score = int(round(base_score))
     warnings = []
     if not regime["buy_allowed"]:
-        warnings.append("شراء جديد محظور: فريم 15m غير متاح أو اتجاه السوق غير مؤهل")
+        warnings.append("شراء جديد محظور: إشارة التوقيت من 1h غير متاحة أو اتجاه السوق غير مؤهل")
     if volume24 < min_volume:
         warnings.append("حجم Coinbase التقديري أقل من الحد المطلوب أو بيانات 24 ساعة غير مكتملة")
         score -= 15
@@ -939,8 +946,8 @@ def make_scan_table(results: list[dict]) -> pd.DataFrame:
                      "24h Coverage": r.get("volume_24h_coverage"), "Spread %": r.get("spread_pct"),
                      "Depth 0.5% USD": r.get("total_depth_usd"), "Book Imbalance": r.get("book_imbalance"),
                      "RSI 1h": r.get("rsi"), "ADX 1h": r.get("adx"), "ATR 1h %": r.get("atr_pct"),
-                     "15m Status": ("متاح" if "15m" in r.get("timeframes", {}) else "غير متاح"),
-                     "15m Error": r.get("candle_meta", {}).get("errors", {}).get("15m", ""),
+                     "Timing Signal": ("بديل 1h — ليس 15m حقيقي" if "15m" in r.get("timeframes", {}) else "غير متاح"),
+                     "Timing Source": "1h" if "15m" in r.get("timeframes", {}) else "",
                      "Hesitation": r.get("hesitation", {}).get("score"),
                      "Accumulation": r.get("accumulation", {}).get("score"),
                      "Grid Count": g.get("grids"), "Grid Spacing %": g.get("spacing_pct"),
@@ -968,9 +975,8 @@ def show_result(r: dict, fee: float, slippage: float) -> None:
     st.caption(f'آخر شمعة UTC: {r["last_candle_utc"]} | فرق السعر عن إغلاق الشمعة: {fmt(r.get("ticker_candle_diff_pct"), 2, "%")} | عمر Ticker: {fmt(r.get("ticker_age_seconds"), 0, " ثانية")}')
     st.write(f'الدعم الأقرب: **{r["support"]:.8g}** | المقاومة الأقرب: **{r["resistance"]:.8g}**')
     st.write(f'RSI: {fmt(r["rsi"])} | ADX: {fmt(r["adx"])} | ATR: {fmt(r["atr_pct"], 2, "%")} | Spread: {fmt(r["spread_pct"], 4, "%")}')
-    st.write(f'توافق الفريمات: **{r["regime"]["alignment"]}** | توقيت 15m: **{r["regime"]["timing"]}** | السماح بالشراء: **{"نعم" if r["regime"]["buy_allowed"] else "لا"}**')
-    # Always render all configured timeframes in a fixed order. Keep 15m visible
-    # even when its download/quality check fails, with the actual failure reason.
+    st.write(f'توافق الفريمات: **{r["regime"]["alignment"]}** | إشارة التوقيت (بديل 1h): **{r["regime"]["timing"]}** | السماح بالشراء: **{"نعم" if r["regime"]["buy_allowed"] else "لا"}**')
+    # Keep a first-row timing proxy visible; it reuses the 1h snapshot and is not true 15m data.
     tf_rows = []
     tf_errors = r.get("candle_meta", {}).get("errors", {})
     for n in ("15m", "1h", "4h", "1d"):
@@ -981,13 +987,12 @@ def show_result(r: dict, fee: float, slippage: float) -> None:
                             "ATR %": np.nan, "تغطية": np.nan, "فجوات": np.nan,
                             "آخر شمعة": "—", "سبب عدم الإتاحة": tf_errors.get(n, "لم تُرجع البيانات")})
             continue
-        tf_rows.append({"الفريم": n, "الحالة": "متاح", "الاتجاه": v["trend"], "Score": v["score"],
+        tf_rows.append({"الفريم": ("إشارة توقيت (بديل 1h)" if n == "15m" else n), "الحالة": ("بديل 1h — ليس 15m حقيقي" if n == "15m" else "متاح"), "الاتجاه": v["trend"], "Score": v["score"],
                         "RSI": v["rsi"], "ADX": v["adx"], "ATR %": v["atr_pct"],
                         "تغطية": v["quality"]["coverage"], "فجوات": v["quality"]["missing"],
                         "آخر شمعة": v["last_time"], "سبب عدم الإتاحة": "—"})
     st.dataframe(pd.DataFrame(tf_rows), use_container_width=True, hide_index=True)
-    if "15m" not in r.get("timeframes", {}):
-        st.warning("فريم 15m غير متاح؛ لذلك الشراء الجديد محظور. السبب: " + str(tf_errors.get("15m", "غير محدد")))
+    st.caption("ملاحظة: صف إشارة التوقيت يعيد استخدام شموع 1h لتجنب طلب 15m منفصل. لا يمكن استخراج OHLCV حقيقي لفريم 15m من شموع الساعة.")
     st.subheader("الدعم والمقاومة")
     zones = []
     for typ, arr in (("دعم", r["structure"]["supports"]), ("مقاومة", r["structure"]["resistances"])):
@@ -1077,7 +1082,7 @@ def main() -> None:
         min_depth = st.number_input("أقل عمق دفتر أوامر داخل 0.5% USD", 1000.0, 1000000.0, 10000.0, 1000.0)
     params = {"capital": capital, "fee": fee, "slippage": slippage, "cash_pct": cash_pct,
               "min_volume": min_volume, "max_spread": max_spread, "min_depth": min_depth}
-    st.info("15m للتوقيت، 1h للزخم، 4h مشتق من 1h، و1d للاتجاه العام. نقص 15m يمنع الشراء الجديد.")
+    st.info("إشارة التوقيت تستخدم بيانات 1h الموجودة دون طلب 15m منفصل؛ 4h مشتق من 1h، و1d للاتجاه العام. إشارة التوقيت هنا ليست شموع 15m حقيقية.")
     tabs = st.tabs(["المسح العالمي", "تحليل زوج يدوي", "Coin Intelligence"])
     with tabs[0]:
         if st.button("ابدأ فحص العملات", type="primary", use_container_width=True):
