@@ -1,0 +1,946 @@
+from __future__ import annotations
+
+import math
+import time
+from datetime import datetime, timezone
+from typing import Any
+
+import numpy as np
+import pandas as pd
+import requests
+import streamlit as st
+
+APP_VERSION = "4.0"
+COINBASE_API = "https://api.exchange.coinbase.com"
+COINGECKO_API = "https://api.coingecko.com/api/v3"
+TIMEOUT = 18
+STABLES = {"USDC", "USDT", "DAI", "USDP", "PYUSD", "EURC", "GUSD"}
+MIN_GRIDS, MAX_GRIDS = 3, 30
+SESSION = requests.Session()
+SESSION.headers.update({"User-Agent": f"SpotGridResearchPRO/{APP_VERSION}", "Accept": "application/json"})
+
+# Coinbase does not provide native 4h candles. 4h is resampled from 1h.
+TIMEFRAMES = {
+    "15m": {"granularity": 900, "days": 14, "weight": 0.15, "minimum": 80},
+    "1h":  {"granularity": 3600, "days": 60, "weight": 0.25, "minimum": 80},
+    "4h":  {"granularity": 14400, "days": 180, "weight": 0.30, "minimum": 80},
+    "1d":  {"granularity": 86400, "days": 365, "weight": 0.30, "minimum": 80},
+}
+
+class MarketDataError(RuntimeError):
+    pass
+
+
+# ------------------------------ HTTP / DATA ------------------------------
+
+def request_json(url: str, params: dict | None = None) -> Any:
+    last_error = None
+    for attempt in range(4):
+        try:
+            response = SESSION.get(url, params=params, timeout=TIMEOUT)
+            if response.status_code in (429, 500, 502, 503, 504):
+                last_error = MarketDataError(f"HTTP {response.status_code}: {response.text[:120]}")
+                if attempt < 3:
+                    time.sleep(min(2 ** attempt, 8))
+                    continue
+            response.raise_for_status()
+            return response.json()
+        except requests.RequestException as exc:
+            last_error = exc
+            if attempt < 3:
+                time.sleep(min(2 ** attempt, 8))
+        except ValueError as exc:
+            raise MarketDataError("المصدر رجّع JSON غير صالح") from exc
+    raise MarketDataError(f"فشل الاتصال بالمصدر: {last_error}") from last_error
+
+
+def cb_get(path: str, params: dict | None = None) -> Any:
+    return request_json(COINBASE_API + path, params)
+
+
+def valid_number(value: Any) -> bool:
+    try:
+        return bool(np.isfinite(float(value)))
+    except (TypeError, ValueError):
+        return False
+
+
+def empty_coin_market(symbol: str, reason: str = "") -> dict:
+    return {
+        "coingecko_id": None, "name": symbol, "symbol": str(symbol).upper(),
+        "market_cap_rank": np.nan, "market_cap": np.nan, "total_volume": np.nan,
+        "price_change_percentage_24h": np.nan, "coin_data_status": "UNAVAILABLE",
+        "coin_data_message": reason,
+    }
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def search_coingecko_coin(symbol: str) -> dict:
+    symbol = str(symbol).strip().lower()
+    if not symbol:
+        return empty_coin_market(symbol, "رمز العملة فارغ")
+    data = request_json(f"{COINGECKO_API}/search", {"query": symbol})
+    exact = [x for x in data.get("coins", []) if str(x.get("symbol", "")).lower() == symbol]
+    if not exact:
+        return empty_coin_market(symbol, "لم يتم العثور على عملة مطابقة")
+    exact.sort(key=lambda x: x.get("market_cap_rank") if isinstance(x.get("market_cap_rank"), (int, float)) else 10**12)
+    x = exact[0]
+    return {"coingecko_id": x.get("id"), "name": x.get("name"), "symbol": symbol.upper(),
+            "market_cap_rank": x.get("market_cap_rank", np.nan), "ambiguous": len(exact) > 1, "matches": len(exact)}
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def fetch_coin_market_by_id(coin_id: str) -> dict:
+    if not coin_id:
+        raise MarketDataError("CoinGecko ID غير موجود")
+    data = request_json(f"{COINGECKO_API}/coins/markets", {
+        "vs_currency": "usd", "ids": coin_id, "sparkline": "false",
+        "price_change_percentage": "24h",
+    })
+    if not isinstance(data, list) or not data:
+        raise MarketDataError("CoinGecko لم يرجع بيانات العملة المطلوبة")
+    row = data[0]
+    return {"coingecko_id": row.get("id"), "name": row.get("name"),
+            "symbol": str(row.get("symbol", "")).upper(), "market_cap_rank": row.get("market_cap_rank", np.nan),
+            "market_cap": row.get("market_cap", np.nan), "total_volume": row.get("total_volume", np.nan),
+            "price_change_percentage_24h": row.get("price_change_percentage_24h", np.nan),
+            "coin_data_status": "OK", "coin_data_message": ""}
+
+
+def normalize_market_data(market: dict | None, symbol: str) -> dict:
+    result = empty_coin_market(symbol)
+    if isinstance(market, dict):
+        result.update(market)
+    result["symbol"] = str(result.get("symbol") or symbol).upper()
+    return result
+
+
+def get_coin_intelligence(symbol: str, market: dict | None = None) -> dict:
+    market = normalize_market_data(market, symbol)
+    coin_id = market.get("coingecko_id")
+    if coin_id and str(coin_id).lower() != "none":
+        try:
+            return fetch_coin_market_by_id(str(coin_id))
+        except Exception as exc:
+            market["coin_data_status"] = "STALE" if any(valid_number(market.get(k)) for k in ("market_cap", "total_volume", "market_cap_rank")) else "ERROR"
+            market["coin_data_message"] = f"تعذر تحديث البيانات: {exc}"
+            if market["coin_data_status"] == "STALE":
+                return market
+    try:
+        found = search_coingecko_coin(symbol)
+        if not found.get("coingecko_id"):
+            market["coin_data_status"] = "UNAVAILABLE"
+            market["coin_data_message"] = found.get("coin_data_message", "العملة غير مدرجة")
+            return market
+        fresh = fetch_coin_market_by_id(found["coingecko_id"])
+        if found.get("ambiguous"):
+            fresh["coin_data_status"] = "AMBIGUOUS"
+            fresh["coin_data_message"] = f"يوجد {found['matches']} عملات بنفس الرمز؛ تم اختيار الأعلى ترتيبًا، راجع المعرف والاسم."
+        return fresh
+    except Exception as exc:
+        market["coin_data_status"] = "ERROR"
+        market["coin_data_message"] = str(exc)
+        return market
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def get_global_top_coins(limit: int = 100) -> pd.DataFrame:
+    limit = min(max(int(limit), 1), 100)
+    data = request_json(f"{COINGECKO_API}/coins/markets", {
+        "vs_currency": "usd", "order": "market_cap_desc", "per_page": limit,
+        "page": 1, "sparkline": "false", "price_change_percentage": "24h",
+    })
+    df = pd.DataFrame(data)
+    if df.empty:
+        raise MarketDataError("قائمة العملات العالمية فارغة")
+    cols = ["id", "symbol", "name", "current_price", "market_cap", "market_cap_rank", "total_volume", "price_change_percentage_24h"]
+    for c in cols:
+        if c not in df:
+            df[c] = np.nan
+    df = df[cols].copy()
+    df["symbol"] = df["symbol"].astype(str).str.upper().str.strip()
+    df["id"] = df["id"].astype(str)
+    return df
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def get_coinbase_products() -> pd.DataFrame:
+    df = pd.DataFrame(cb_get("/products"))
+    required = {"id", "base_currency", "quote_currency", "status"}
+    if df.empty or not required.issubset(df.columns):
+        raise MarketDataError("تعذر قراءة قائمة أزواج Coinbase")
+    for c in ("base_currency", "quote_currency", "status"):
+        df[c] = df[c].astype(str).str.upper().str.strip()
+    df = df[(df.quote_currency == "USD") & (df.status == "ONLINE") & (~df.base_currency.isin(STABLES))]
+    return df.drop_duplicates("id").sort_values("id").reset_index(drop=True)
+
+
+def match_global_coins(global_coins: pd.DataFrame, products: pd.DataFrame) -> pd.DataFrame:
+    if global_coins.empty or products.empty:
+        return pd.DataFrame()
+    coins = global_coins.rename(columns={"id": "coingecko_id"}).copy()
+    pairs = products.rename(columns={"id": "product_id"}).copy()
+    coins["symbol"] = coins.symbol.astype(str).str.upper().str.strip()
+    pairs["base_currency"] = pairs.base_currency.astype(str).str.upper().str.strip()
+    # Avoid false mapping when CoinGecko has multiple assets with the same ticker.
+    ambiguous_symbols = set(coins.loc[coins.symbol.duplicated(keep=False), "symbol"])
+    coins = coins[~coins.symbol.isin(ambiguous_symbols)].copy()
+    merged = coins.merge(pairs[["product_id", "base_currency"]], left_on="symbol", right_on="base_currency", how="inner")
+    if merged.empty:
+        return merged
+    # Multiple assets may share a ticker. Do not silently keep an arbitrary duplicate.
+    merged = merged.sort_values(["market_cap_rank", "coingecko_id"], na_position="last")
+    return merged.drop_duplicates("product_id").reset_index(drop=True)
+
+
+# ------------------------------ CANDLES ------------------------------
+
+def _clean_candles(payload: list) -> pd.DataFrame:
+    if not payload:
+        return pd.DataFrame(columns=["time", "low", "high", "open", "close", "volume"])
+    df = pd.DataFrame(payload, columns=["epoch", "low", "high", "open", "close", "volume"])
+    for c in ["epoch", "low", "high", "open", "close", "volume"]:
+        df[c] = pd.to_numeric(df[c], errors="coerce")
+    df["time"] = pd.to_datetime(df.pop("epoch"), unit="s", utc=True, errors="coerce")
+    df = df.dropna(subset=["time", "low", "high", "open", "close", "volume"])
+    df = df[(df.low > 0) & (df.high >= df.low) & (df.open > 0) & (df.close > 0) & (df.volume >= 0)]
+    return df.drop_duplicates("time").sort_values("time").reset_index(drop=True)
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def fetch_candles(product_id: str, granularity: int = 3600, days: int = 180) -> tuple[pd.DataFrame, dict]:
+    allowed = {60, 300, 900, 3600, 21600, 86400}
+    if granularity not in allowed:
+        raise ValueError("الفريم غير مدعوم من Coinbase")
+    if days <= 0:
+        raise ValueError("الفترة التاريخية غير صالحة")
+    now = int(time.time())
+    requested = min(max(int(days * 86400 / granularity), 80), 5000)
+    start = now - requested * granularity
+    frames, cursor, calls = [], start, 0
+    # Coinbase limits each candle response to 300 bars. Request non-overlapping chunks.
+    while cursor < now:
+        end = min(cursor + 299 * granularity, now)
+        payload = cb_get(f"/products/{product_id}/candles", {
+            "granularity": granularity,
+            "start": datetime.fromtimestamp(cursor, timezone.utc).isoformat(),
+            "end": datetime.fromtimestamp(end, timezone.utc).isoformat(),
+        })
+        calls += 1
+        if payload:
+            frames.append(_clean_candles(payload))
+        cursor = end
+        if cursor < now:
+            time.sleep(0.12)
+    if not frames:
+        raise MarketDataError(f"لا توجد شموع للزوج {product_id}")
+    df = pd.concat(frames, ignore_index=True).drop_duplicates("time").sort_values("time").reset_index(drop=True)
+    # Exclude the currently forming candle; preserve all earlier completed bars.
+    if not df.empty:
+        current_open = pd.Timestamp(now - (now % granularity), unit="s", tz="UTC")
+        df = df[df.time < current_open].reset_index(drop=True)
+    if len(df) < 80:
+        raise MarketDataError(f"الشموع المكتملة {len(df)} فقط؛ الحد الأدنى 80")
+    gaps = df.time.diff().dt.total_seconds().dropna()
+    missing = int(np.maximum(0, np.round(gaps / granularity) - 1).sum()) if len(gaps) else 0
+    expected = max(1, int((df.time.iloc[-1] - df.time.iloc[0]).total_seconds() / granularity) + 1)
+    meta = {"requested_candles": requested, "completed_candles": len(df), "missing_intervals": missing,
+            "api_requests": calls, "granularity_seconds": granularity,
+            "first_candle": df.time.iloc[0].isoformat(), "last_candle": df.time.iloc[-1].isoformat(),
+            "coverage_ratio": round(len(df) / expected, 4)}
+    return df, meta
+
+
+def resample_ohlcv(df: pd.DataFrame, rule: str) -> pd.DataFrame:
+    x = df.set_index("time").sort_index()
+    grouped = x.resample(rule, label="left", closed="left")
+    out = grouped.agg({
+        "open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"
+    }).dropna(subset=["open", "high", "low", "close"])
+    # Keep only complete aggregate bars; a 4h bar must contain four 1h candles.
+    expected_parts = int(pd.Timedelta(rule).total_seconds() / 3600)
+    counts = grouped["close"].count()
+    out = out[counts.reindex(out.index).fillna(0) == expected_parts]
+    # Remove the unfinished resampled bar.
+    now = pd.Timestamp.now(tz="UTC")
+    duration = pd.Timedelta(rule)
+    if len(out) and out.index[-1] + duration > now:
+        out = out.iloc[:-1]
+    out = out.reset_index()
+    if len(out) < 80:
+        raise MarketDataError(f"شموع {rule} المكتملة غير كافية: {len(out)}")
+    return out
+
+
+def fetch_timeframe(product_id: str, name: str) -> tuple[pd.DataFrame, dict]:
+    cfg = TIMEFRAMES[name]
+    if name == "4h":
+        # Fetch 1h history and aggregate into true 4h bars.
+        raw, base_meta = fetch_candles(product_id, 3600, cfg["days"])
+        out = resample_ohlcv(raw, "4h")
+        meta = dict(base_meta)
+        meta.update({"derived_from": "1h", "granularity_seconds": 14400, "completed_candles": len(out)})
+        return out, meta
+    return fetch_candles(product_id, cfg["granularity"], cfg["days"])
+
+
+# ------------------------------ INDICATORS ------------------------------
+
+def wilder(series: pd.Series, period: int) -> pd.Series:
+    values = pd.to_numeric(series, errors="coerce").astype(float)
+    out = pd.Series(np.nan, index=values.index, dtype=float)
+    valid_positions = np.flatnonzero(values.notna().to_numpy())
+    if len(valid_positions) < period:
+        return out
+    first_pos = int(valid_positions[period - 1])
+    previous = float(values.iloc[valid_positions[:period]].mean())
+    out.iloc[first_pos] = previous
+    for pos in range(first_pos + 1, len(values)):
+        cur = values.iloc[pos]
+        if pd.notna(cur):
+            previous = (previous * (period - 1) + float(cur)) / period
+            out.iloc[pos] = previous
+    return out
+
+
+def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
+    x = df.copy()
+    close = x.close.astype(float)
+    delta = close.diff()
+    gain, loss = delta.clip(lower=0), -delta.clip(upper=0)
+    ag, al = wilder(gain, 14), wilder(loss, 14)
+    rs = ag / al.replace(0, np.nan)
+    x["rsi"] = (100 - 100 / (1 + rs)).mask((al == 0) & (ag > 0), 100).mask((ag == 0) & (al > 0), 0).mask((ag == 0) & (al == 0), 50)
+    for p in (20, 50, 200):
+        x[f"ema{p}"] = close.ewm(span=p, adjust=False, min_periods=p).mean()
+    fast = close.ewm(span=12, adjust=False, min_periods=12).mean()
+    slow = close.ewm(span=26, adjust=False, min_periods=26).mean()
+    x["macd"] = fast - slow
+    x["macd_signal"] = x.macd.ewm(span=9, adjust=False, min_periods=9).mean()
+    x["macd_hist"] = x.macd - x.macd_signal
+    prev = close.shift(1)
+    tr = pd.concat([x.high - x.low, (x.high - prev).abs(), (x.low - prev).abs()], axis=1).max(axis=1)
+    x["atr"] = wilder(tr, 14)
+    up, down = x.high.diff(), -x.low.diff()
+    plus_dm = up.where((up > down) & (up > 0), 0.0)
+    minus_dm = down.where((down > up) & (down > 0), 0.0)
+    plus_di = 100 * wilder(plus_dm, 14) / x.atr.replace(0, np.nan)
+    minus_di = 100 * wilder(minus_dm, 14) / x.atr.replace(0, np.nan)
+    dx = 100 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan)
+    x["plus_di"], x["minus_di"], x["adx"] = plus_di, minus_di, wilder(dx, 14)
+    x["vol_ma20"] = x.volume.rolling(20, min_periods=20).mean()
+    x["relative_volume"] = x.volume / x.vol_ma20.replace(0, np.nan)
+    x["daily_return"] = close.pct_change()
+    x["vwap_proxy"] = ((x.high + x.low + close) / 3 * x.volume).rolling(20, min_periods=1).sum() / x.volume.rolling(20, min_periods=1).sum().replace(0, np.nan)
+    x["atr_pct"] = x.atr / close * 100
+    x["range_pct"] = (x.high.rolling(20).max() / x.low.rolling(20).min() - 1) * 100
+    return x
+
+
+def classify_trend(df: pd.DataFrame) -> tuple[str, int]:
+    r = df.iloc[-1]
+    bull = bear = 0
+    checks = [
+        (r.get("close"), r.get("ema200"), 25),
+        (r.get("ema50"), r.get("ema200"), 15),
+        (r.get("ema20"), r.get("ema50"), 15),
+        (r.get("macd"), r.get("macd_signal"), 15),
+    ]
+    for a, b, points in checks:
+        if pd.notna(a) and pd.notna(b):
+            if a > b: bull += points
+            elif a < b: bear += points
+    if pd.notna(r.get("rsi")):
+        if 50 <= r.rsi <= 68: bull += 15
+        elif r.rsi > 68: bull += 5
+        elif r.rsi < 45: bear += 15
+    if pd.notna(r.get("adx")) and r.adx >= 20 and pd.notna(r.get("plus_di")) and pd.notna(r.get("minus_di")):
+        if r.plus_di > r.minus_di: bull += 15
+        elif r.minus_di > r.plus_di: bear += 15
+    net = int(np.clip(50 + (bull - bear) / 2, 0, 100))
+    return ("صاعد" if net >= 65 else "هابط" if net <= 35 else "عرضي/مختلط"), net
+
+
+def _tf_snapshot(df: pd.DataFrame) -> dict:
+    x = add_indicators(df)
+    trend, score = classify_trend(x)
+    r = x.iloc[-1]
+    return {"dataframe": x, "trend": trend, "score": score, "close": float(r.close),
+            "rsi": float(r.rsi) if pd.notna(r.rsi) else np.nan,
+            "adx": float(r.adx) if pd.notna(r.adx) else np.nan,
+            "atr_pct": float(r.atr_pct) if pd.notna(r.atr_pct) else np.nan,
+            "ema20": float(r.ema20) if pd.notna(r.ema20) else np.nan,
+            "ema50": float(r.ema50) if pd.notna(r.ema50) else np.nan,
+            "ema200": float(r.ema200) if pd.notna(r.ema200) else np.nan,
+            "macd_hist": float(r.macd_hist) if pd.notna(r.macd_hist) else np.nan}
+
+
+# ------------------------------ PRICE STRUCTURE ------------------------------
+
+def _pivot_points(df: pd.DataFrame, window: int = 3) -> tuple[list[dict], list[dict]]:
+    x = df.tail(500).reset_index(drop=True)
+    highs, lows = x.high.to_numpy(), x.low.to_numpy()
+    peaks, troughs = [], []
+    for i in range(window, len(x) - window):
+        if highs[i] == np.max(highs[i-window:i+window+1]):
+            peaks.append({"price": float(highs[i]), "time": x.time.iloc[i], "volume": float(x.volume.iloc[i])})
+        if lows[i] == np.min(lows[i-window:i+window+1]):
+            troughs.append({"price": float(lows[i]), "time": x.time.iloc[i], "volume": float(x.volume.iloc[i])})
+    return peaks, troughs
+
+
+def cluster_zones(points: list[dict], tolerance_pct: float = 0.65, max_zones: int = 12) -> list[dict]:
+    if not points:
+        return []
+    pts = sorted(points, key=lambda p: p["price"])
+    clusters: list[list[dict]] = []
+    for p in pts:
+        if not clusters:
+            clusters.append([p]); continue
+        center = float(np.mean([z["price"] for z in clusters[-1]]))
+        if abs(p["price"] / center - 1) * 100 <= tolerance_pct:
+            clusters[-1].append(p)
+        else:
+            clusters.append([p])
+    zones = []
+    for group in clusters:
+        prices = np.array([p["price"] for p in group], dtype=float)
+        center = float(np.average(prices, weights=np.maximum([p["volume"] for p in group], 1e-12)))
+        spread = max((prices.max() - prices.min()) / 2, center * tolerance_pct / 200)
+        zones.append({"low": center - spread, "high": center + spread, "price": center,
+                      "touches": len(group), "volume": float(sum(p["volume"] for p in group)),
+                      "last_test": max(p["time"] for p in group).isoformat()})
+    zones.sort(key=lambda z: (z["touches"], z["volume"]), reverse=True)
+    return zones[:max_zones]
+
+
+def volume_profile(df: pd.DataFrame, bins: int = 40) -> dict:
+    x = df.tail(500).copy()
+    typical = (x.high + x.low + x.close) / 3
+    lo, hi = float(x.low.min()), float(x.high.max())
+    if not np.isfinite(lo + hi) or hi <= lo:
+        return {"poc": np.nan, "vah": np.nan, "val": np.nan, "nodes": []}
+    edges = np.linspace(lo, hi, bins + 1)
+    idx = np.clip(np.digitize(typical, edges) - 1, 0, bins - 1)
+    vol = np.zeros(bins, dtype=float)
+    for i, v in zip(idx, x.volume.to_numpy(dtype=float)):
+        vol[i] += max(v, 0)
+    centers = (edges[:-1] + edges[1:]) / 2
+    total = vol.sum()
+    if total <= 0:
+        return {"poc": np.nan, "vah": np.nan, "val": np.nan, "nodes": []}
+    poc_i = int(np.argmax(vol))
+    order = np.argsort(vol)[::-1]
+    chosen, acc = [], 0.0
+    for i in order:
+        chosen.append(int(i)); acc += vol[i]
+        if acc >= total * 0.70: break
+    return {"poc": float(centers[poc_i]), "vah": float(edges[max(chosen) + 1]),
+            "val": float(edges[min(chosen)]),
+            "nodes": [{"price": float(centers[i]), "volume": float(vol[i])} for i in np.argsort(vol)[-5:][::-1]]}
+
+
+def price_structure(df: pd.DataFrame, price: float) -> dict:
+    peaks, troughs = _pivot_points(df, 3)
+    supports = [p for p in troughs if p["price"] < price]
+    resistances = [p for p in peaks if p["price"] > price]
+    sz = cluster_zones(supports)
+    rz = cluster_zones(resistances)
+    sz.sort(key=lambda z: z["price"], reverse=True)
+    rz.sort(key=lambda z: z["price"])
+    profile = volume_profile(df)
+    # A zone strength score combines repeat tests, traded volume rank and recency.
+    all_vol = np.array([z["volume"] for z in sz + rz], dtype=float)
+    vmax = float(all_vol.max()) if len(all_vol) else 0.0
+    for z in sz + rz:
+        touch_score = min(40, z["touches"] * 10)
+        volume_score = 30 * z["volume"] / vmax if vmax > 0 else 0
+        age_days = max(0, (pd.Timestamp.now(tz="UTC") - pd.Timestamp(z["last_test"])).total_seconds() / 86400)
+        recency_score = 30 * math.exp(-age_days / 90)
+        z["strength"] = int(np.clip(round(touch_score + volume_score + recency_score), 0, 100))
+    # If no pivot exists, report a rolling extreme as a provisional level, never disguise it as confirmed.
+    if not sz:
+        low = float(df.low.tail(30).min())
+        sz = [{"low": low * .998, "high": low * 1.002, "price": low, "touches": 0, "volume": 0.0,
+               "last_test": None, "strength": 10, "provisional": True}]
+    if not rz:
+        high = float(df.high.tail(30).max())
+        rz = [{"low": high * .998, "high": high * 1.002, "price": high, "touches": 0, "volume": 0.0,
+               "last_test": None, "strength": 10, "provisional": True}]
+    return {"supports": sz[:3], "resistances": rz[:3], "profile": profile,
+            "support": sz[0]["price"], "resistance": rz[0]["price"]}
+
+
+def hesitation_analysis(df: pd.DataFrame) -> dict:
+    x = add_indicators(df).tail(40)
+    if len(x) < 25:
+        return {"status": "INSUFFICIENT", "score": 0, "range_pct": np.nan, "atr_compression": np.nan,
+                "relative_volume": np.nan, "interpretation": "بيانات غير كافية"}
+    recent = x.tail(12)
+    range_pct = (recent.high.max() / recent.low.min() - 1) * 100
+    atr_now = float(recent.atr_pct.tail(5).mean())
+    atr_prev = float(x.atr_pct.iloc[:-12].tail(12).mean())
+    compression = atr_now / atr_prev if atr_prev > 0 else np.nan
+    rv = float(recent.relative_volume.replace([np.inf, -np.inf], np.nan).median())
+    tight = range_pct < max(3.0, atr_now * 5)
+    compressed = valid_number(compression) and compression < 0.80
+    quiet_volume = valid_number(rv) and rv < 0.90
+    score = int(30 * tight + 35 * compressed + 20 * quiet_volume + 15 * (range_pct < 2.0))
+    status = "تردد/انكماش" if score >= 55 else "نطاق عرضي" if score >= 35 else "لا يوجد تردد واضح"
+    return {"status": status, "score": score, "range_pct": range_pct, "atr_compression": compression,
+            "relative_volume": rv, "interpretation": "انكماش سعري مع هدوء نسبي؛ لا يثبت التجميع بمفرده." if score >= 55 else "لا توجد أدلة كافية على انكماش قوي."}
+
+
+def accumulation_analysis(df: pd.DataFrame) -> dict:
+    x = add_indicators(df).tail(60)
+    if len(x) < 30:
+        return {"score": 0, "label": "بيانات غير كافية"}
+    recent = x.tail(15)
+    prior = x.iloc[-30:-15]
+    range_pct = (recent.high.max() / recent.low.min() - 1) * 100
+    rv = float(recent.relative_volume.replace([np.inf, -np.inf], np.nan).median())
+    close_location = ((recent.close - recent.low) / (recent.high - recent.low).replace(0, np.nan)).mean()
+    flow_proxy = float((((recent.close - recent.low) - (recent.high - recent.close)) /
+                        (recent.high - recent.low).replace(0, np.nan) * recent.volume).sum())
+    prior_flow = float((((prior.close - prior.low) - (prior.high - prior.close)) /
+                        (prior.high - prior.low).replace(0, np.nan) * prior.volume).sum())
+    score = 0
+    score += 30 if range_pct < 5 else 15 if range_pct < 9 else 0
+    score += 25 if close_location > 0.60 else 12 if close_location > 0.50 else 0
+    score += 25 if flow_proxy > 0 and flow_proxy > prior_flow else 0
+    score += 20 if valid_number(rv) and 0.5 <= rv <= 1.25 else 0
+    label = "اشتباه تجميع" if score >= 65 else "محايد/عرضي" if score >= 40 else "لا توجد إشارة تجميع"
+    return {"score": int(score), "label": label, "range_pct": range_pct,
+            "relative_volume": rv, "close_location": float(close_location) if pd.notna(close_location) else np.nan,
+            "flow_proxy": flow_proxy, "warning": "تقدير OHLCV تقريبي وليس تدفق صفقات حقيقيًا."}
+
+
+def swing_levels(df: pd.DataFrame, window: int = 3) -> tuple[float, float]:
+    p = float(df.close.iloc[-1])
+    structure = price_structure(df, p)
+    return float(structure["support"]), float(structure["resistance"])
+
+
+# ------------------------------ LIQUIDITY ------------------------------
+
+@st.cache_data(ttl=45, show_spinner=False)
+def get_ticker(product_id: str) -> dict:
+    d = cb_get(f"/products/{product_id}/ticker")
+    return d if isinstance(d, dict) else {}
+
+
+@st.cache_data(ttl=45, show_spinner=False)
+def get_order_book(product_id: str) -> dict:
+    d = cb_get(f"/products/{product_id}/book", {"level": 2})
+    return d if isinstance(d, dict) else {}
+
+
+def liquidity_snapshot(product_id: str) -> dict:
+    ticker, book = get_ticker(product_id), get_order_book(product_id)
+    def num(v):
+        try:
+            z = float(v)
+            return z if np.isfinite(z) else 0.0
+        except (TypeError, ValueError):
+            return 0.0
+    bid, ask, last = num(ticker.get("bid")), num(ticker.get("ask")), num(ticker.get("price"))
+    mid = (bid + ask) / 2 if bid > 0 and ask >= bid else last
+    spread = ((ask - bid) / mid * 100) if bid > 0 and ask >= bid and mid > 0 else np.nan
+    def depth(levels, band):
+        total = 0.0
+        for level in levels or []:
+            try:
+                p, q = num(level[0]), num(level[1])
+                if p > 0 and q > 0 and mid > 0 and abs(p / mid - 1) * 100 <= band:
+                    total += p * q
+            except (TypeError, ValueError, IndexError):
+                continue
+        return total
+    bids, asks = book.get("bids", []), book.get("asks", [])
+    b05, a05 = depth(bids, .5), depth(asks, .5)
+    b1, a1 = depth(bids, 1.0), depth(asks, 1.0)
+    total = b05 + a05
+    imbalance = (b05 - a05) / total if total > 0 else np.nan
+    return {"last": last, "bid": bid, "ask": ask, "mid": mid, "spread_pct": spread,
+            "bid_depth_0_5": b05, "ask_depth_0_5": a05, "depth_0_5": total,
+            "bid_depth_1": b1, "ask_depth_1": a1, "depth_1": b1 + a1,
+            "book_imbalance": imbalance, "book_levels": len(bids) + len(asks)}
+
+
+def classify_market_regime(tfs: dict) -> dict:
+    names = [n for n in TIMEFRAMES if n in tfs]
+    weight_sum = sum(TIMEFRAMES[n]["weight"] for n in names)
+    if weight_sum <= 0:
+        raise MarketDataError("لا توجد فريمات صالحة")
+    weighted = sum((1 if tfs[n]["trend"] == "صاعد" else -1 if tfs[n]["trend"] == "هابط" else 0)
+                   * TIMEFRAMES[n]["weight"] for n in names) / weight_sum
+    bullish = sum(TIMEFRAMES[n]["weight"] for n in names if tfs[n]["trend"] == "صاعد") / weight_sum
+    bearish = sum(TIMEFRAMES[n]["weight"] for n in names if tfs[n]["trend"] == "هابط") / weight_sum
+    four, daily = tfs["4h"], tfs["1d"]
+    danger = ((daily["trend"] == "هابط" and four["trend"] == "هابط") or
+              daily["score"] <= 25 or (valid_number(four["atr_pct"]) and four["atr_pct"] > 10))
+    if danger: regime = "DANGER"
+    elif weighted >= .50 and bullish >= .60: regime = "STRONG"
+    elif weighted >= .10 and bearish < .35: regime = "NORMAL"
+    else: regime = "WEAK"
+    timing = tfs.get("15m", {}).get("trend", "غير متاح")
+    buy_allowed = regime in ("STRONG", "NORMAL") and four["trend"] != "هابط" and daily["trend"] != "هابط" and timing != "هابط"
+    return {"regime": regime, "weighted_direction": weighted, "bullish_weight": bullish,
+            "bearish_weight": bearish, "buy_allowed": buy_allowed, "timing": timing,
+            "alignment": "متوافق صعوديًا" if bullish >= .65 and bearish <= .15 else
+                         "متوافق هبوطيًا" if bearish >= .65 and bullish <= .15 else "مختلط"}
+
+
+# ------------------------------ GRID ENGINE ------------------------------
+
+def adaptive_grid_count(lower: float, upper: float, price: float, atr_pct: float,
+                        fee: float, slippage: float, min_grids: int = MIN_GRIDS,
+                        max_grids: int = MAX_GRIDS) -> dict:
+    if not (0 < lower < price < upper):
+        raise ValueError("نطاق الشبكة غير صالح")
+    if not (0 <= fee < .1 and 0 <= slippage < .1):
+        raise ValueError("الرسوم أو الانزلاق غير صالح")
+    if not valid_number(atr_pct) or atr_pct <= 0:
+        raise ValueError("بيانات ATR غير كافية")
+    cost = (((1 + fee) * (1 + slippage) / ((1 - fee) * (1 - slippage))) - 1) * 100
+    target = min(5.0, max(cost * 1.5, atr_pct * .80, .50))
+    raw = math.log(upper / lower) / math.log(1 + target / 100)
+    grids = int(np.clip(math.floor(raw), min_grids, max_grids))
+    levels = np.geomspace(lower, upper, grids + 1)
+    spacing = (levels[1] / levels[0] - 1) * 100
+    net = (((1 + spacing / 100) * (1 - fee) * (1 - slippage) /
+            ((1 + fee) * (1 + slippage))) - 1) * 100
+    return {"grids": grids, "target_spacing_pct": target, "actual_spacing_pct": spacing,
+            "cost_pct": cost, "range_pct": (upper / lower - 1) * 100,
+            "net_grid_pct_est": net, "economic": net > 0.10,
+            "min_grids": min_grids, "max_grids": max_grids}
+
+
+def calculate_grid(price: float, lower: float, upper: float, atr_pct: float, capital: float,
+                   fee: float, slippage: float, cash_pct: float, buy_allowed: bool = True) -> dict:
+    if capital <= 0: raise ValueError("رأس المال غير صالح")
+    if not 0 < cash_pct < 100: raise ValueError("نسبة النقد غير صالحة")
+    a = adaptive_grid_count(lower, upper, price, atr_pct, fee, slippage)
+    levels = np.geomspace(lower, upper, a["grids"] + 1)
+    buys = [float(v) for v in levels if v < price]
+    sells = [float(v) for v in levels if v > price]
+    cash, asset = capital * cash_pct / 100, capital * (1 - cash_pct / 100)
+    if not buy_allowed: buys = []
+    buy_cash, sell_asset = (cash if buys else 0.0), (asset if sells else 0.0)
+    return {"levels": [float(v) for v in levels], "buy_levels_prices": buys, "sell_levels_prices": sells,
+            "grids": a["grids"], "spacing_pct": a["actual_spacing_pct"],
+            "net_grid_pct_est": a["net_grid_pct_est"], "cash_budget_usd": cash,
+            "asset_budget_usd": asset, "asset_units_est": asset / price,
+            "buy_order_usd": buy_cash / len(buys) if buys else 0.0,
+            "sell_order_value_usd": sell_asset / len(sells) if sells else 0.0,
+            "buy_levels": len(buys), "sell_levels": len(sells), "buy_allowed": buy_allowed, "adaptive": a}
+
+
+# ------------------------------ ANALYSIS ------------------------------
+
+def fetch_multi_timeframes(product_id: str) -> tuple[dict, dict]:
+    snapshots, metas, errors = {}, {}, {}
+    # Fetch 180 days of 1h candles once, then reuse the same validated source
+    # for both the 60-day 1h analysis and true 4h aggregation.
+    try:
+        hourly_all, hourly_meta = fetch_candles(product_id, 3600, 180)
+        cutoff = pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=60)
+        hourly_60d = hourly_all[hourly_all.time >= cutoff].reset_index(drop=True)
+        if len(hourly_60d) < TIMEFRAMES["1h"]["minimum"]:
+            raise MarketDataError("بيانات 1h أقل من الحد الأدنى")
+        snapshots["1h"] = _tf_snapshot(hourly_60d)
+        metas["1h"] = dict(hourly_meta, analysis_window_days=60)
+    except Exception as exc:
+        errors["1h"] = str(exc)
+        hourly_all = None
+    try:
+        if hourly_all is None:
+            raise MarketDataError("تعذر بناء 4h بسبب فشل مصدر 1h")
+        four = resample_ohlcv(hourly_all, "4h")
+        if len(four) < TIMEFRAMES["4h"]["minimum"]:
+            raise MarketDataError("بيانات 4h أقل من الحد الأدنى")
+        snapshots["4h"] = _tf_snapshot(four)
+        metas["4h"] = dict(hourly_meta, derived_from="1h", granularity_seconds=14400,
+                           completed_candles=len(four), analysis_window_days=180)
+    except Exception as exc:
+        errors["4h"] = str(exc)
+    for name in ("15m", "1d"):
+        try:
+            raw, meta = fetch_timeframe(product_id, name)
+            if len(raw) < TIMEFRAMES[name]["minimum"]:
+                raise MarketDataError(f"بيانات {name} أقل من الحد الأدنى")
+            snapshots[name], metas[name] = _tf_snapshot(raw), meta
+        except Exception as exc:
+            errors[name] = str(exc)
+    required = [n for n in ("1h", "4h", "1d") if n not in snapshots]
+    if required:
+        raise MarketDataError("فشل تحميل فريمات أساسية: " + ", ".join(required) + " | " + " ; ".join(errors.values()))
+    return snapshots, {"timeframes": metas, "errors": errors}
+
+
+def analyze(product_id: str, market_row: dict, capital: float, fee: float, slippage: float,
+            cash_pct: float, min_volume: float, max_spread: float, min_depth: float) -> dict:
+    tfs, tf_meta = fetch_multi_timeframes(product_id)
+    hourly, df = tfs["1h"], tfs["1h"]["dataframe"]
+    liquidity = liquidity_snapshot(product_id)
+    candle_price = float(df.close.iloc[-1])
+    price = liquidity["last"] if liquidity["last"] > 0 else candle_price
+    if price <= 0: raise MarketDataError("السعر الحالي غير صالح")
+    structure = price_structure(tfs["4h"]["dataframe"], price)
+    support, resistance = structure["support"], structure["resistance"]
+    atr_pct = hourly["atr_pct"]
+    if not valid_number(atr_pct) or atr_pct <= 0: raise MarketDataError("ATR غير صالح")
+    hesitation = hesitation_analysis(tfs["1h"]["dataframe"])
+    accumulation = accumulation_analysis(tfs["1h"]["dataframe"])
+    profile = structure["profile"]
+    # Range extends beyond the nearest levels using volatility, but keeps confirmed levels visible separately.
+    buffer = max(.04, 2.5 * atr_pct / 100)
+    lower = min(support, price * (1 - buffer))
+    upper = max(resistance, price * (1 + buffer))
+    if not lower < price < upper:
+        lower, upper = price * .95, price * 1.05
+    regime = classify_market_regime(tfs)
+    recent = df.tail(24)
+    coverage = 0.0
+    if len(recent) >= 2:
+        span = (recent.time.iloc[-1] - recent.time.iloc[0]).total_seconds()
+        coverage = min(1.0, span / (23 * 3600))
+    candle_volume24 = float((recent.volume * recent.close).sum()) if len(recent) >= 20 and coverage >= .85 else 0.0
+    market_volume = market_row.get("total_volume", np.nan) if isinstance(market_row, dict) else np.nan
+    # CoinGecko is exchange-aggregated 24h volume; keep it separate from Coinbase candle estimate.
+    volume24 = candle_volume24
+    grid = calculate_grid(price, lower, upper, atr_pct, capital, fee, slippage, cash_pct, regime["buy_allowed"])
+    weights = {n: TIMEFRAMES[n]["weight"] for n in tfs}
+    weight_sum = sum(weights.values())
+    base_score = sum(tfs[n]["score"] * weights[n] for n in tfs) / weight_sum
+    score = int(round(base_score))
+    warnings = []
+    if not regime["buy_allowed"]: warnings.append(f"محظور فتح شراء جديد — Regime {regime['regime']}")
+    if regime["timing"] == "هابط": warnings.append("فريم 15 دقيقة لا يؤكد توقيت الشراء")
+    if volume24 < min_volume:
+        warnings.append("حجم تداول Coinbase التقديري أقل من الحد المطلوب أو تغطية 24 ساعة غير مكتملة")
+        score -= 15
+    spread = liquidity["spread_pct"]
+    if not valid_number(spread): warnings.append("تعذر قياس السبريد"); score -= 10
+    elif spread > max_spread: warnings.append("السبريد أعلى من الحد المسموح"); score -= 20
+    depth = liquidity["depth_0_5"]
+    if depth < min_depth: warnings.append("عمق دفتر الأوامر داخل 0.5% منخفض"); score -= 15
+    if valid_number(atr_pct) and atr_pct > 8: warnings.append("تذبذب مرتفع"); score -= 15
+    if grid["net_grid_pct_est"] <= .10: warnings.append("صافي المسافة لا يوفر هامشًا كافيًا بعد الرسوم والانزلاق"); score -= 25
+    if hesitation["score"] >= 55: warnings.append("السعر في حالة تردد/انكماش؛ اتجاه الاختراق غير مؤكد")
+    if accumulation["score"] >= 65: warnings.append("اشتباه تجميع وفق بيانات OHLCV؛ يحتاج تأكيدًا بالحجم والاختراق")
+    score = int(np.clip(score, 0, 100))
+    mode = "NO_TRADE" if (not regime["buy_allowed"] or score < 50 or volume24 < min_volume * .25 or
+                          grid["net_grid_pct_est"] <= .10 or (valid_number(spread) and spread > max_spread * 2)) else (
+                          "HIGH" if score >= 80 else "MEDIUM" if score >= 65 else "LOW")
+    return {"symbol": product_id, "market": market_row, "price": price, "candle_close": candle_price,
+            "trend": hourly["trend"], "technical_score": hourly["score"], "score": score, "mode": mode,
+            "support": support, "resistance": resistance, "structure": structure,
+            "atr_pct": atr_pct, "rsi": hourly["rsi"], "adx": hourly["adx"],
+            "ema20": hourly["ema20"], "ema50": hourly["ema50"], "ema200": hourly["ema200"],
+            "macd": float(df.macd.iloc[-1]) if pd.notna(df.macd.iloc[-1]) else np.nan,
+            "volume_24h_est": volume24, "coingecko_volume_24h": market_volume,
+            "volume_24h_coverage": coverage, "spread_pct": spread,
+            "bid_depth_usd": liquidity["bid_depth_0_5"], "ask_depth_usd": liquidity["ask_depth_0_5"],
+            "total_depth_usd": depth, "book_imbalance": liquidity["book_imbalance"],
+            "bid": liquidity["bid"], "ask": liquidity["ask"], "lower": lower, "upper": upper,
+            "grid": grid, "warnings": warnings, "candles": len(df), "candle_meta": tf_meta,
+            "dataframe": df, "timeframes": tfs, "regime": regime,
+            "hesitation": hesitation, "accumulation": accumulation,
+            "last_candle_utc": df.time.iloc[-1].isoformat()}
+
+
+# ------------------------------ VALIDATION / BACKTEST ------------------------------
+
+def backtest_grid_proxy(df: pd.DataFrame, fee: float, slippage: float, lookback: int = 300) -> dict:
+    """Conservative bar-based proxy, not exchange fill simulation."""
+    x = df.tail(lookback).copy()
+    if len(x) < 80:
+        return {"status": "INSUFFICIENT", "bars": len(x)}
+    ind = add_indicators(x)
+    ret = ind.close.pct_change().dropna()
+    gross = float((1 + ret).prod() - 1)
+    turnover = float(ret.abs().sum())
+    cost_rate = 2 * (fee + slippage)
+    cost_est = turnover * cost_rate
+    net = gross - cost_est
+    dd = (ind.close / ind.close.cummax() - 1).min() * 100
+    win = float((ret > 0).mean() * 100)
+    return {"status": "PROXY_ONLY", "bars": len(x), "buy_hold_return_pct": gross * 100,
+            "estimated_turnover_cost_pct": cost_est * 100, "net_proxy_return_pct": net * 100,
+            "max_drawdown_pct": float(dd), "positive_bar_pct": win,
+            "warning": "اختبار تقريبي على إغلاقات الشموع؛ لا يحاكي تنفيذ أوامر Grid أو ترتيب لمس مستويات High/Low."}
+
+
+# ------------------------------ TABLES / UI ------------------------------
+
+def make_scan_table(results: list[dict]) -> pd.DataFrame:
+    rows = []
+    for r in results:
+        if r.get("mode") == "ERROR":
+            rows.append({"Pair": r.get("symbol"), "Mode": "ERROR", "Score": 0, "Warnings": " | ".join(r.get("warnings", []))})
+            continue
+        g, a, rg, m = r.get("grid", {}), r.get("grid", {}).get("adaptive", {}), r.get("regime", {}), r.get("market", {})
+        rows.append({"Pair": r.get("symbol"), "Mode": r.get("mode"), "Regime": rg.get("regime"),
+                     "Buy Allowed": rg.get("buy_allowed"), "TF Alignment": rg.get("alignment"),
+                     "Score": r.get("score"), "Trend 1h": r.get("trend"), "Global Rank": m.get("market_cap_rank"),
+                     "Market Cap USD": m.get("market_cap"), "CoinGecko Volume USD": m.get("total_volume"),
+                     "Price USD": r.get("price"), "Coinbase 24h Candle Estimate USD": r.get("volume_24h_est"),
+                     "Spread %": r.get("spread_pct"), "Depth 0.5% USD": r.get("total_depth_usd"),
+                     "Book Imbalance": r.get("book_imbalance"), "RSI 1h": r.get("rsi"), "ADX 1h": r.get("adx"),
+                     "ATR 1h %": r.get("atr_pct"), "Hesitation": r.get("hesitation", {}).get("score"),
+                     "Accumulation": r.get("accumulation", {}).get("score"), "Grid Count": g.get("grids"),
+                     "Grid Spacing %": g.get("spacing_pct"), "Grid Lower": r.get("lower"),
+                     "Grid Upper": r.get("upper"), "Net Cycle % Est.": g.get("net_grid_pct_est"),
+                     "Warnings": " | ".join(r.get("warnings", []))})
+    return pd.DataFrame(rows).sort_values(["Score", "Global Rank"], ascending=[False, True], na_position="last").reset_index(drop=True) if rows else pd.DataFrame()
+
+
+def show_result(r: dict, fee: float, slippage: float) -> None:
+    cols = st.columns(4)
+    cols[0].metric("MODE", r["mode"])
+    cols[1].metric("Score", f'{r["score"]}/100')
+    cols[2].metric("Regime", r["regime"]["regime"])
+    cols[3].metric("السعر الحالي", f'{r["price"]:.8g} USD')
+    st.write(f'الدعم الأقرب: **{r["support"]:.8g}** | المقاومة الأقرب: **{r["resistance"]:.8g}**')
+    st.write(f'RSI: {r["rsi"]:.2f} | ADX: {r["adx"]:.2f} | ATR: {r["atr_pct"]:.2f}% | Spread: {r["spread_pct"]:.4f}%')
+    st.write(f'توافق الفريمات: **{r["regime"]["alignment"]}** | توقيت 15m: **{r["regime"]["timing"]}** | السماح بالشراء: **{"نعم" if r["regime"]["buy_allowed"] else "لا"}**')
+    tf_rows = [{"الفريم": n, "الاتجاه": v["trend"], "Score": v["score"], "RSI": v["rsi"], "ADX": v["adx"], "ATR %": v["atr_pct"]} for n, v in r["timeframes"].items()]
+    st.dataframe(pd.DataFrame(tf_rows), use_container_width=True, hide_index=True)
+    st.subheader("الدعم والمقاومة")
+    zones = []
+    for typ, arr in (("دعم", r["structure"]["supports"]), ("مقاومة", r["structure"]["resistances"])):
+        for z in arr:
+            zones.append({"النوع": typ, "من": z["low"], "إلى": z["high"], "المركز": z["price"],
+                          "القوة": z["strength"], "عدد الاختبارات": z["touches"], "آخر اختبار": z["last_test"]})
+    st.dataframe(pd.DataFrame(zones), use_container_width=True, hide_index=True)
+    p = r["structure"]["profile"]
+    st.write(f'Volume Profile — POC: {p["poc"]:.8g} | VAL: {p["val"]:.8g} | VAH: {p["vah"]:.8g}')
+    h, ac = r["hesitation"], r["accumulation"]
+    c = st.columns(2)
+    c[0].metric("تردد السعر", f'{h["score"]}/100', h["status"])
+    c[1].metric("اشتباه التجميع", f'{ac["score"]}/100', ac["label"])
+    st.caption("درجات التردد والتجميع مؤشرات استدلالية من OHLCV وليست إثباتًا لتدفق أوامر المؤسسات.")
+    liq = st.columns(4)
+    liq[0].metric("عمق Bid داخل 0.5%", f'${r["bid_depth_usd"]:,.0f}')
+    liq[1].metric("عمق Ask داخل 0.5%", f'${r["ask_depth_usd"]:,.0f}')
+    liq[2].metric("اختلال الدفتر", f'{r["book_imbalance"]:.3f}' if valid_number(r["book_imbalance"]) else "N/A")
+    liq[3].metric("صافي دورة الشبكة", f'{r["grid"]["net_grid_pct_est"]:.3f}%')
+    g = r["grid"]
+    st.subheader("الشبكات التكيفية")
+    c = st.columns(4)
+    c[0].metric("عدد الشبكات", g["grids"])
+    c[1].metric("المسافة الفعلية", f'{g["spacing_pct"]:.3f}%')
+    c[2].metric("أمر الشراء التقديري", f'${g["buy_order_usd"]:.2f}')
+    c[3].metric("قيمة البيع التقديرية", f'${g["sell_order_value_usd"]:.2f}')
+    st.write(f'النقد: ${g["cash_budget_usd"]:.2f} | مخزون الأصل المفترض: ${g["asset_budget_usd"]:.2f} | كمية الأصل: {g["asset_units_est"]:.8g}')
+    st.dataframe(pd.DataFrame({"Grid level USD": g["levels"], "Side": ["BUY" if x < r["price"] else "SELL" if x > r["price"] else "MARKET" for x in g["levels"]]}), use_container_width=True, hide_index=True)
+    if r["warnings"]: st.warning(" | ".join(r["warnings"]))
+    bt = backtest_grid_proxy(r["dataframe"], fee, slippage)
+    st.subheader("فحص تاريخي أولي")
+    st.json(bt)
+
+
+def coin_intelligence(r: dict) -> None:
+    st.subheader("Coin Intelligence")
+    symbol = r["symbol"].split("-")[0]
+    market = get_coin_intelligence(symbol, r.get("market", {}))
+    cols = st.columns(4)
+    rank, cap, vol, change = (market.get(k) for k in ("market_cap_rank", "market_cap", "total_volume", "price_change_percentage_24h"))
+    cols[0].metric("الترتيب العالمي", f"#{int(rank)}" if valid_number(rank) else "غير متاح")
+    cols[1].metric("Market Cap", f"${cap:,.0f}" if valid_number(cap) else "غير متاح")
+    cols[2].metric("حجم التداول العالمي", f"${vol:,.0f}" if valid_number(vol) else "غير متاح")
+    cols[3].metric("تغير 24 ساعة", f"{change:.2f}%" if valid_number(change) else "غير متاح")
+    status = market.get("coin_data_status", "UNAVAILABLE")
+    if status == "OK": st.success(f'{market.get("name")} | CoinGecko ID: {market.get("coingecko_id")}')
+    else: st.warning(market.get("coin_data_message", f"حالة البيانات: {status}"))
+    st.json({"CoinGecko ID": market.get("coingecko_id"), "CoinGecko Status": status,
+             "Coinbase Pair": r["symbol"], "Current Price USD": r["price"],
+             "Support": r["support"], "Resistance": r["resistance"]})
+    for tf, snap in r["timeframes"].items():
+        with st.expander(f"شموع {tf}"):
+            st.dataframe(snap["dataframe"].tail(150), use_container_width=True, hide_index=True)
+            st.download_button(f"تحميل {tf} CSV", snap["dataframe"].to_csv(index=False).encode("utf-8-sig"),
+                               f'{r["symbol"]}_{tf}.csv', "text/csv", key=f"dl_{tf}_{r['symbol']}")
+
+
+def main() -> None:
+    st.set_page_config(page_title="Spot Grid Research PRO 4.0", page_icon="📊", layout="wide")
+    st.title("Spot Grid Research PRO 4.0")
+    st.caption("تحليل بحثي فقط — لا ينفذ صفقات ولا يضمن الأرباح.")
+    with st.sidebar:
+        st.header("إعدادات المحرك")
+        capital = st.number_input("رأس المال الإجمالي USD", min_value=50.0, value=1000.0, step=50.0)
+        cash_pct = st.slider("النقد % — والباقي مخزون أصل", 10, 90, 50)
+        fee = st.number_input("رسوم كل جانب كنسبة عشرية (0.006 = 0.6%)", 0.0, 0.03, 0.006, 0.0005, format="%.4f")
+        slippage = st.number_input("الانزلاق لكل جانب كنسبة عشرية", 0.0, 0.03, 0.001, 0.0005, format="%.4f")
+        top_n = st.slider("عدد العملات العالمية", 20, 100, 100, 10)
+        scan_limit = st.slider("عدد أزواج Coinbase للفحص", 5, 100, 20, 5)
+        min_volume = st.number_input("أقل حجم تداول Coinbase تقديري USD", 10000.0, 10000000.0, 250000.0, 25000.0)
+        max_spread = st.number_input("أقصى سبريد %", 0.01, 5.0, 0.50, 0.05)
+        min_depth = st.number_input("أقل عمق دفتر أوامر داخل 0.5% USD", 1000.0, 1000000.0, 10000.0, 1000.0)
+    st.info("15m للتوقيت، 1h للزخم، 4h مشتق فعليًا من 1h، و1d للاتجاه العام. لا تستخدم نتيجة منفردة كأمر تداول.")
+    tabs = st.tabs(["المسح العالمي", "تحليل زوج يدوي", "Coin Intelligence"])
+    with tabs[0]:
+        if st.button("ابدأ فحص العملات", type="primary", use_container_width=True):
+            try:
+                with st.spinner("تحميل العملات العالمية وأزواج Coinbase..."):
+                    coins, products = get_global_top_coins(top_n), get_coinbase_products()
+                    matched = match_global_coins(coins, products)
+                if matched.empty:
+                    st.error("لا توجد أزواج مطابقة بين CoinGecko وCoinbase USD.")
+                else:
+                    matched = matched.head(min(scan_limit, len(matched))).copy()
+                    st.info(f"الأزواج المطابقة: {len(match_global_coins(coins, products))} | المختارة: {len(matched)}")
+                    results, progress, status = [], st.progress(0), st.empty()
+                    for i, (_, row) in enumerate(matched.iterrows(), start=1):
+                        pair = str(row.product_id).strip().upper()
+                        status.write(f"تحليل {pair} — {i}/{len(matched)}")
+                        try:
+                            results.append(analyze(pair, row.to_dict(), capital, fee, slippage, cash_pct, min_volume, max_spread, min_depth))
+                        except Exception as exc:
+                            results.append({"symbol": pair, "mode": "ERROR", "score": 0, "warnings": [str(exc)], "market": row.to_dict()})
+                        progress.progress(int(i / len(matched) * 100))
+                    status.empty(); progress.empty()
+                    st.session_state["scan_results"] = results
+                    st.session_state["scan_table"] = make_scan_table(results)
+                    ok = sum(x.get("mode") != "ERROR" for x in results)
+                    st.success(f"انتهى الفحص: {ok} ناجح | {len(results)-ok} فشل")
+            except Exception as exc:
+                st.error(f"فشل المسح: {exc}")
+        if "scan_table" in st.session_state:
+            st.subheader("ترتيب العملات")
+            st.dataframe(st.session_state["scan_table"], use_container_width=True, hide_index=True)
+            st.download_button("تحميل نتائج الفحص CSV", st.session_state["scan_table"].to_csv(index=False).encode("utf-8-sig"), "spot_grid_scan.csv", "text/csv")
+            candidates = [x for x in st.session_state["scan_results"] if x.get("mode") not in ("ERROR", "NO_TRADE")]
+            if candidates:
+                best = max(candidates, key=lambda x: x.get("score", 0))
+                st.success(f'أفضل مرشح بحثي: {best["symbol"]} | {best["mode"]} | Score {best["score"]}/100')
+                if st.button("اختيار أفضل مرشح"): st.session_state["selected_coin"] = best
+            else: st.warning("NO TRADE — لا توجد عملة اجتازت الشروط.")
+    with tabs[1]:
+        pair = st.text_input("زوج Coinbase USD", "BTC-USD").strip().upper()
+        if st.button("حلّل الزوج", use_container_width=True):
+            try:
+                available = set(get_coinbase_products().id.tolist())
+                if pair not in available: st.error("الزوج غير متاح على Coinbase USD.")
+                else:
+                    base = pair.split("-")[0]
+                    market = empty_coin_market(base)
+                    with st.spinner("تحميل الفريمات والتحليل..."):
+                        result = analyze(pair, market, capital, fee, slippage, cash_pct, min_volume, max_spread, min_depth)
+                    st.session_state["manual_result"] = result
+                    st.session_state["selected_coin"] = result
+            except Exception as exc: st.error(str(exc))
+        if "manual_result" in st.session_state: show_result(st.session_state["manual_result"], fee, slippage)
+    with tabs[2]:
+        selected = st.session_state.get("selected_coin")
+        if selected:
+            show_result(selected, fee, slippage)
+            st.divider()
+            coin_intelligence(selected)
+        else: st.info("اعمل فحص للعملات أو حلّل زوج يدويًا لعرض بيانات العملة هنا.")
+
+
+if __name__ == "__main__":
+    main()
