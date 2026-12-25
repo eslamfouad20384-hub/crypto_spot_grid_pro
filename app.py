@@ -11,7 +11,7 @@ import pandas as pd
 import requests
 import streamlit as st
 
-APP_VERSION = "4.2"
+APP_VERSION = "4.4"
 COINBASE_API = "https://api.exchange.coinbase.com"
 COINGECKO_API = "https://api.coingecko.com/api/v3"
 TIMEOUT = 18
@@ -925,6 +925,8 @@ def make_scan_table(results: list[dict]) -> pd.DataFrame:
     for r in results:
         if r.get("mode") == "ERROR":
             rows.append({"Pair": r.get("symbol"), "Mode": "ERROR", "Score": 0, "Global Rank": np.nan,
+                         "15m Status": "غير متاح/لم يكتمل التحليل",
+                         "15m Error": " | ".join(r.get("warnings", [])),
                          "Warnings": " | ".join(r.get("warnings", []))})
             continue
         g, rg, m = r.get("grid", {}), r.get("regime", {}), r.get("market", {})
@@ -937,6 +939,8 @@ def make_scan_table(results: list[dict]) -> pd.DataFrame:
                      "24h Coverage": r.get("volume_24h_coverage"), "Spread %": r.get("spread_pct"),
                      "Depth 0.5% USD": r.get("total_depth_usd"), "Book Imbalance": r.get("book_imbalance"),
                      "RSI 1h": r.get("rsi"), "ADX 1h": r.get("adx"), "ATR 1h %": r.get("atr_pct"),
+                     "15m Status": ("متاح" if "15m" in r.get("timeframes", {}) else "غير متاح"),
+                     "15m Error": r.get("candle_meta", {}).get("errors", {}).get("15m", ""),
                      "Hesitation": r.get("hesitation", {}).get("score"),
                      "Accumulation": r.get("accumulation", {}).get("score"),
                      "Grid Count": g.get("grids"), "Grid Spacing %": g.get("spacing_pct"),
@@ -965,10 +969,25 @@ def show_result(r: dict, fee: float, slippage: float) -> None:
     st.write(f'الدعم الأقرب: **{r["support"]:.8g}** | المقاومة الأقرب: **{r["resistance"]:.8g}**')
     st.write(f'RSI: {fmt(r["rsi"])} | ADX: {fmt(r["adx"])} | ATR: {fmt(r["atr_pct"], 2, "%")} | Spread: {fmt(r["spread_pct"], 4, "%")}')
     st.write(f'توافق الفريمات: **{r["regime"]["alignment"]}** | توقيت 15m: **{r["regime"]["timing"]}** | السماح بالشراء: **{"نعم" if r["regime"]["buy_allowed"] else "لا"}**')
-    tf_rows = [{"الفريم": n, "الاتجاه": v["trend"], "Score": v["score"], "RSI": v["rsi"],
-                "ADX": v["adx"], "ATR %": v["atr_pct"], "تغطية": v["quality"]["coverage"],
-                "فجوات": v["quality"]["missing"], "آخر شمعة": v["last_time"]} for n, v in r["timeframes"].items()]
+    # Always render all configured timeframes in a fixed order. Keep 15m visible
+    # even when its download/quality check fails, with the actual failure reason.
+    tf_rows = []
+    tf_errors = r.get("candle_meta", {}).get("errors", {})
+    for n in ("15m", "1h", "4h", "1d"):
+        v = r.get("timeframes", {}).get(n)
+        if v is None:
+            tf_rows.append({"الفريم": n, "الحالة": "غير متاح", "الاتجاه": "—",
+                            "Score": np.nan, "RSI": np.nan, "ADX": np.nan,
+                            "ATR %": np.nan, "تغطية": np.nan, "فجوات": np.nan,
+                            "آخر شمعة": "—", "سبب عدم الإتاحة": tf_errors.get(n, "لم تُرجع البيانات")})
+            continue
+        tf_rows.append({"الفريم": n, "الحالة": "متاح", "الاتجاه": v["trend"], "Score": v["score"],
+                        "RSI": v["rsi"], "ADX": v["adx"], "ATR %": v["atr_pct"],
+                        "تغطية": v["quality"]["coverage"], "فجوات": v["quality"]["missing"],
+                        "آخر شمعة": v["last_time"], "سبب عدم الإتاحة": "—"})
     st.dataframe(pd.DataFrame(tf_rows), use_container_width=True, hide_index=True)
+    if "15m" not in r.get("timeframes", {}):
+        st.warning("فريم 15m غير متاح؛ لذلك الشراء الجديد محظور. السبب: " + str(tf_errors.get("15m", "غير محدد")))
     st.subheader("الدعم والمقاومة")
     zones = []
     for typ, arr in (("دعم", r["structure"]["supports"]), ("مقاومة", r["structure"]["resistances"])):
