@@ -11,7 +11,7 @@ import pandas as pd
 import requests
 import streamlit as st
 
-APP_VERSION = "5.2"
+APP_VERSION = "5.0"
 COINBASE_API = "https://api.exchange.coinbase.com"
 COINGECKO_API = "https://api.coingecko.com/api/v3"
 TIMEOUT = 18
@@ -23,17 +23,13 @@ _LAST_REQUEST_AT = 0.0
 MIN_REQUEST_INTERVAL = 0.15  # shared pacing across Coinbase and CoinGecko requests
 SESSION.headers.update({"User-Agent": f"SpotGridResearchPRO/{APP_VERSION}", "Accept": "application/json"})
 
-TIMEFRAME_ORDER = ("15m", "1h", "4h", "1d", "1w", "1M")
-CORE_TIMEFRAMES = ("15m", "1h", "4h", "1d")
+TIMEFRAME_DISPLAY_ORDER = ("15m", "1h", "4h", "1d")
+
 TIMEFRAMES = {
     "15m": {"granularity": 900, "days": 14, "weight": 0.15, "minimum": 80},
     "1h": {"granularity": 3600, "days": 60, "weight": 0.25, "minimum": 80},
     "4h": {"granularity": 14400, "days": 180, "weight": 0.30, "minimum": 80},
-    # 5 years of daily candles are the source for daily, weekly and monthly analysis.
-    "1d": {"granularity": 86400, "days": 1825, "weight": 0.30, "minimum": 80},
-    # Long-term frames are confirmations only; they do not change the entry gate weights.
-    "1w": {"granularity": None, "days": 1825, "weight": 0.0, "minimum": 40},
-    "1M": {"granularity": None, "days": 1825, "weight": 0.0, "minimum": 24},
+    "1d": {"granularity": 86400, "days": 365, "weight": 0.30, "minimum": 80},
 }
 
 
@@ -252,11 +248,6 @@ def _clean_candles(payload: list) -> pd.DataFrame:
 
 @st.cache_data(ttl=300, show_spinner=False)
 def fetch_candles(product_id: str, granularity: int = 3600, days: int = 180) -> tuple[pd.DataFrame, dict]:
-    """Fetch candles in <=300-slot windows, then retry interior gaps explicitly.
-
-    Coinbase may omit intervals with no candle/trade data. We never synthesize OHLCV.
-    All timestamps are UTC bucket opens; duplicate boundary rows are deduplicated.
-    """
     allowed = {60, 300, 900, 3600, 21600, 86400}
     if granularity not in allowed or days <= 0:
         raise ValueError("الفريم أو الفترة التاريخية غير صالحين")
@@ -264,126 +255,44 @@ def fetch_candles(product_id: str, granularity: int = 3600, days: int = 180) -> 
     current_open = now - (now % granularity)
     requested = min(max(int(days * 86400 / granularity), 80), 5000)
     start = current_open - requested * granularity
-    cols = ["time", "low", "high", "open", "close", "volume"]
-    frames, chunk_ranges = [], []
-
-    def pull_window(window_start: int, window_end: int, phase: str) -> pd.DataFrame:
-        # At most 300 expected bucket timestamps per Coinbase request.
-        end = min(window_end, window_start + 299 * granularity)
+    frames, cursor, calls = [], start, 0
+    while cursor < current_open:
+        # Inclusive API boundaries may overlap by one candle; duplicates are removed below.
+        end = min(cursor + 299 * granularity, current_open)
         payload = cb_get(f"/products/{product_id}/candles", {
             "granularity": granularity,
-            "start": datetime.fromtimestamp(window_start, timezone.utc).isoformat(),
+            "start": datetime.fromtimestamp(cursor, timezone.utc).isoformat(),
             "end": datetime.fromtimestamp(end, timezone.utc).isoformat(),
         })
-        clean = _clean_candles(payload) if payload else pd.DataFrame(columns=cols)
-        chunk_ranges.append({
-            "phase": phase,
-            "requested_start": datetime.fromtimestamp(window_start, timezone.utc).isoformat(),
-            "requested_end": datetime.fromtimestamp(end, timezone.utc).isoformat(),
-            "raw_rows": int(len(payload)) if isinstance(payload, list) else 0,
-            "valid_rows": int(len(clean)),
-            "returned_first": clean.time.iloc[0].isoformat() if not clean.empty else None,
-            "returned_last": clean.time.iloc[-1].isoformat() if not clean.empty else None,
-        })
-        return clean
-
-    # Initial collection. Adjacent windows are contiguous; duplicate boundary rows are removed after merging.
-    cursor, calls = start, 0
-    while cursor < current_open:
-        end = min(cursor + 299 * granularity, current_open - granularity)
-        chunk = pull_window(cursor, end, "initial")
         calls += 1
-        if not chunk.empty:
-            frames.append(chunk)
-        next_cursor = end + granularity
-        if next_cursor <= cursor:
+        if payload:
+            frames.append(_clean_candles(payload))
+        if end <= cursor:
             break
-        cursor = next_cursor
+        cursor = end
         if cursor < current_open:
             time.sleep(0.15)
-
     if not frames:
         raise MarketDataError(f"لا توجد شموع للزوج {product_id}")
-
-    def combine() -> pd.DataFrame:
-        return (pd.concat(frames, ignore_index=True).drop_duplicates("time")
-                .sort_values("time").reset_index(drop=True))
-
-    df = combine()
+    df = pd.concat(frames, ignore_index=True).drop_duplicates("time").sort_values("time").reset_index(drop=True)
     df = df[df.time < pd.Timestamp(current_open, unit="s", tz="UTC")].reset_index(drop=True)
-
-    # Targeted recovery: ask Coinbase again for each missing interior range, with one
-    # real candle of padding on both sides. Retry twice; no interpolated rows are added.
-    recovered_attempts = 0
-    for attempt in (1, 2):
-        if len(df) < 2:
-            break
-        diffs = df.time.diff().dt.total_seconds().dropna().to_numpy()
-        missing_by_gap = np.maximum(0, np.rint(diffs / granularity).astype(int) - 1)
-        gap_positions = np.flatnonzero(missing_by_gap > 0)
-        if not len(gap_positions):
-            break
-        requests_this_pass = []
-        for pos in gap_positions:
-            left = int(pd.Timestamp(df.time.iloc[pos]).timestamp())
-            right = int(pd.Timestamp(df.time.iloc[pos + 1]).timestamp())
-            missing_slots = max(0, int(round((right - left) / granularity)) - 1)
-            if missing_slots <= 0:
-                continue
-            # Split unusually long gaps into API-sized windows.
-            gap_start, gap_end = left + granularity, right - granularity
-            padded_start = max(start, gap_start - granularity)
-            padded_end = min(current_open - granularity, gap_end + granularity)
-            cursor2 = padded_start
-            while cursor2 <= padded_end:
-                end2 = min(cursor2 + 299 * granularity, padded_end)
-                requests_this_pass.append((cursor2, end2))
-                cursor2 = end2 + granularity
-        if not requests_this_pass:
-            break
-        recovered_any = False
-        for a, b in requests_this_pass:
-            try:
-                chunk = pull_window(a, b, f"recovery_{attempt}")
-                calls += 1
-                recovered_attempts += 1
-                if not chunk.empty:
-                    before = len(df)
-                    frames.append(chunk)
-                    df = combine()
-                    df = df[df.time < pd.Timestamp(current_open, unit="s", tz="UTC")].reset_index(drop=True)
-                    recovered_any = recovered_any or len(df) > before
-            except Exception as exc:
-                chunk_ranges.append({"phase": f"recovery_{attempt}", "requested_start": datetime.fromtimestamp(a, timezone.utc).isoformat(),
-                                     "requested_end": datetime.fromtimestamp(b, timezone.utc).isoformat(), "error": str(exc)[:240]})
-            time.sleep(0.15)
-        if not recovered_any:
-            break
-
     if len(df) < 80:
         raise MarketDataError(f"الشموع المكتملة {len(df)} فقط؛ الحد الأدنى 80")
-
     gaps = df.time.diff().dt.total_seconds().dropna()
-    missing = int(np.maximum(0, np.rint(gaps.to_numpy(dtype=float) / granularity).astype(int) - 1).sum()) if len(gaps) else 0
-    expected_span = int((df.time.iloc[-1] - df.time.iloc[0]).total_seconds() / granularity) + 1
-    expected_requested = max(1, int((current_open - start) / granularity))
-    meta = {
-        "requested_candles": requested, "completed_candles": len(df),
-        "missing_intervals": missing, "api_requests": calls,
-        "recovery_requests": recovered_attempts, "granularity_seconds": granularity,
-        "first_candle": df.time.iloc[0].isoformat(), "last_candle": df.time.iloc[-1].isoformat(),
-        "coverage_ratio": round(len(df) / max(expected_span, 1), 4),
-        "requested_window_coverage_ratio": round(min(len(df), expected_requested) / expected_requested, 4),
-        "chunk_ranges": chunk_ranges,
-    }
+    missing = int(np.maximum(0, np.round(gaps / granularity) - 1).sum()) if len(gaps) else 0
+    expected = int((df.time.iloc[-1] - df.time.iloc[0]).total_seconds() / granularity) + 1
+    meta = {"requested_candles": requested, "completed_candles": len(df), "missing_intervals": missing,
+            "api_requests": calls, "granularity_seconds": granularity,
+            "first_candle": df.time.iloc[0].isoformat(), "last_candle": df.time.iloc[-1].isoformat(),
+            "coverage_ratio": round(len(df) / max(expected, 1), 4)}
     return df, meta
 
 
 def validate_contiguous(df: pd.DataFrame, granularity: int, max_gap_ratio: float = 0.002,
                         max_consecutive_missing: int = 2) -> dict:
-    """Validate timestamps without synthesizing candles; return explicit missing-slot diagnostics."""
+    """Validate ordering/alignment; tolerate sparse API omissions but reject long outages."""
     base = {"valid": False, "missing": 0, "coverage": 0.0, "aligned": False,
-            "ordered_unique": False, "max_consecutive_missing": 0, "gap_details": []}
+            "ordered_unique": False, "max_consecutive_missing": 0}
     if granularity <= 0 or df.empty or len(df) < 2 or "time" not in df:
         return base
     times = pd.to_datetime(df["time"], utc=True, errors="coerce")
@@ -397,16 +306,6 @@ def validate_contiguous(df: pd.DataFrame, granularity: int, max_gap_ratio: float
     missing_by_gap = np.maximum(0, slots - 1)
     missing = int(missing_by_gap.sum())
     max_run = int(missing_by_gap.max()) if len(missing_by_gap) else 0
-    gap_details = []
-    for i, count in enumerate(missing_by_gap):
-        if count:
-            gap_details.append({
-                "after": times.iloc[i].isoformat(),
-                "before": times.iloc[i + 1].isoformat(),
-                "missing_candles": int(count),
-                "missing_from": (times.iloc[i] + pd.Timedelta(seconds=granularity)).isoformat(),
-                "missing_to": (times.iloc[i + 1] - pd.Timedelta(seconds=granularity)).isoformat(),
-            })
     expected = int((times.iloc[-1] - times.iloc[0]).total_seconds() / granularity) + 1
     coverage = len(times) / max(expected, 1)
     within_budget = missing <= max(1, int(np.ceil(expected * max_gap_ratio)))
@@ -414,7 +313,7 @@ def validate_contiguous(df: pd.DataFrame, granularity: int, max_gap_ratio: float
              max_run <= int(max_consecutive_missing) and coverage >= 1 - max_gap_ratio)
     return {"valid": bool(valid), "missing": missing, "coverage": float(coverage),
             "aligned": aligned, "ordered_unique": ordered_unique,
-            "max_consecutive_missing": max_run, "gap_details": gap_details}
+            "max_consecutive_missing": max_run}
 
 
 def resample_ohlcv(df: pd.DataFrame, rule: str) -> pd.DataFrame:
@@ -451,73 +350,6 @@ def resample_ohlcv(df: pd.DataFrame, rule: str) -> pd.DataFrame:
     if len(out) < 80:
         raise MarketDataError(f"شموع {rule} المكتملة غير كافية: {len(out)}")
     return out[["time", "open", "high", "low", "close", "volume"]]
-
-
-
-def resample_daily_calendar(df: pd.DataFrame, period: str) -> pd.DataFrame:
-    """Build only fully completed UTC weekly/monthly candles from real daily candles."""
-    required = {"time", "open", "high", "low", "close", "volume"}
-    if df.empty or not required.issubset(df.columns):
-        raise MarketDataError("البيانات اليومية غير كافية لبناء الفريم الطويل")
-    x = df[["time", "open", "high", "low", "close", "volume"]].copy()
-    x["time"] = pd.to_datetime(x["time"], utc=True, errors="coerce")
-    x = x.dropna(subset=["time"]).sort_values("time").drop_duplicates("time")
-    if x.empty or not (x.time.dt.hour.eq(0) & x.time.dt.minute.eq(0)).all():
-        raise MarketDataError("شموع اليوم غير محاذية لبداية اليوم UTC")
-    x = x.set_index("time")
-    rule = "W-MON" if period == "1w" else "MS"
-    grouped = x.resample(rule, label="left", closed="left")
-    agg = grouped.agg({"open":"first", "high":"max", "low":"min", "close":"last", "volume":"sum"})
-    now = pd.Timestamp.now(tz="UTC")
-    rows = []
-    for start, group in grouped:
-        if group.empty:
-            continue
-        end = start + (pd.Timedelta(days=7) if period == "1w" else pd.offsets.MonthBegin(1))
-        # Do not publish a partial current week/month as a completed candle.
-        if end > now:
-            continue
-        expected = pd.date_range(start, end - pd.Timedelta(days=1), freq="1D", tz="UTC")
-        if len(group) != len(expected) or not group.index.equals(expected):
-            continue
-        row = agg.loc[start]
-        rows.append({"time": start, "open": row.open, "high": row.high, "low": row.low,
-                     "close": row.close, "volume": row.volume})
-    out = pd.DataFrame(rows, columns=["time", "open", "high", "low", "close", "volume"])
-    minimum = TIMEFRAMES[period]["minimum"]
-    if len(out) < minimum:
-        raise MarketDataError(f"عدد شموع {period} المكتملة غير كافٍ: {len(out)}؛ المطلوب {minimum}")
-    return out
-
-
-def _calendar_tf_snapshot(df: pd.DataFrame, name: str) -> dict:
-    """Snapshot for calendar periods; monthly bars have variable duration."""
-    if len(df) < TIMEFRAMES[name]["minimum"]:
-        raise MarketDataError(f"بيانات {name} أقل من الحد الأدنى")
-    x = add_indicators(df)
-    trend, score = classify_trend(x)
-    r = x.iloc[-1]
-    missing = 0
-    if len(x) > 1:
-        diffs = pd.to_datetime(x.time, utc=True).diff().dropna()
-        if name == "1w":
-            missing = int(sum(max(0, round(v.total_seconds()/604800)-1) for v in diffs))
-        else:
-            stamps = pd.to_datetime(x.time, utc=True)
-            expected = pd.date_range(stamps.iloc[0], stamps.iloc[-1], freq="MS", tz="UTC")
-            missing = max(0, len(expected) - len(stamps))
-    quality = {"valid": True, "missing": missing, "coverage": (len(x)/(len(x)+missing)) if len(x)+missing else 0.0,
-               "aligned": True, "ordered_unique": True, "max_consecutive_missing": missing,
-               "status": "CLEAN" if missing == 0 else "DEGRADED",
-               "warning": "" if missing == 0 else f"توجد {missing} فترات مفقودة؛ لم يتم تعويضها"}
-    trend_strength = float(np.clip((safe_float(r.adx, 0.0)/50.0)*100, 0, 100)) if valid_number(r.adx) else 0.0
-    return {"dataframe":x, "trend":trend, "score":score, "trend_strength":trend_strength,
-            "close":float(r.close), "rsi":safe_float(r.rsi), "adx":safe_float(r.adx),
-            "atr_pct":safe_float(r.atr_pct), "cmf":safe_float(r.get("cmf20")),
-            "obv_change20_pct":safe_float(r.get("obv_change20_pct")), "mfi":safe_float(r.get("mfi")),
-            "ema20":safe_float(r.ema20), "ema50":safe_float(r.ema50), "ema200":safe_float(r.ema200),
-            "macd_hist":safe_float(r.macd_hist), "quality":quality,
-            "last_time":x.time.iloc[-1].isoformat(), "period_note":"فريم مشتق من شموع يومية مكتملة"}
 
 
 def fetch_timeframe(product_id: str, name: str) -> tuple[pd.DataFrame, dict]:
@@ -622,9 +454,8 @@ def classify_trend(df: pd.DataFrame) -> tuple[str, int]:
     return ("صاعد" if net >= 65 else "هابط" if net <= 35 else "عرضي/مختلط"), net
 
 
-def _tf_snapshot(df: pd.DataFrame, granularity: int, *, max_gap_ratio: float = 0.002,
-                 max_consecutive_missing: int = 2) -> dict:
-    quality = validate_contiguous(df, granularity, max_gap_ratio, max_consecutive_missing)
+def _tf_snapshot(df: pd.DataFrame, granularity: int) -> dict:
+    quality = validate_contiguous(df, granularity)
     if not quality["valid"]:
         raise MarketDataError(
             f"جودة الشموع خارج حدود السماح: {quality['missing']} فجوة، "
@@ -987,56 +818,42 @@ def calculate_grid(price: float, lower: float, upper: float, atr_pct: float, cap
 
 def fetch_multi_timeframes(product_id: str) -> tuple[dict, dict]:
     snapshots, metas, errors = {}, {}, {}
-    hourly_all = None
     try:
         hourly_all, hourly_meta = fetch_candles(product_id, 3600, 180)
         cutoff = pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=60)
         hourly_60d = hourly_all[hourly_all.time >= cutoff].reset_index(drop=True)
         snapshots["1h"] = _tf_snapshot(hourly_60d, 3600)
-        metas["1h"] = dict(hourly_meta, completed_candles=len(hourly_60d), analysis_window_days=60)
+        metas["1h"] = dict(hourly_meta, completed_candles=len(hourly_60d),
+                            analysis_window_days=60,
+                            analysis_first_candle=hourly_60d.time.iloc[0].isoformat(),
+                            analysis_last_candle=hourly_60d.time.iloc[-1].isoformat())
     except Exception as exc:
         errors["1h"] = str(exc)
+        hourly_all = None
     try:
         if hourly_all is None:
             raise MarketDataError("تعذر بناء 4h بسبب فشل مصدر 1h")
         four = resample_ohlcv(hourly_all, "4h")
         snapshots["4h"] = _tf_snapshot(four, 14400)
-        metas["4h"] = {"derived_from":"1h", "granularity_seconds":14400, "completed_candles":len(four)}
+        metas["4h"] = dict(hourly_meta, derived_from="1h", granularity_seconds=14400,
+                           completed_candles=len(four), analysis_window_days=180)
     except Exception as exc:
         errors["4h"] = str(exc)
-    # Intraday timing frame remains native Coinbase data; no synthetic candles.
-    try:
-        raw15, meta15 = fetch_candles(product_id, 900, TIMEFRAMES["15m"]["days"])
-        snapshots["15m"] = _tf_snapshot(raw15, 900, max_gap_ratio=0.01, max_consecutive_missing=8)
-        metas["15m"] = meta15
-    except Exception as exc:
-        errors["15m"] = str(exc)
-    # One daily history powers 1d, 1w and 1M to keep aggregation consistent.
-    daily = None
-    try:
-        daily, daily_meta = fetch_candles(product_id, 86400, TIMEFRAMES["1d"]["days"])
-        snapshots["1d"] = _tf_snapshot(daily, 86400)
-        metas["1d"] = dict(daily_meta, analysis_window_days=TIMEFRAMES["1d"]["days"])
-    except Exception as exc:
-        errors["1d"] = str(exc)
-    if daily is not None:
-        for name in ("1w", "1M"):
-            try:
-                aggregated = resample_daily_calendar(daily, name)
-                snapshots[name] = _calendar_tf_snapshot(aggregated, name)
-                metas[name] = {"derived_from":"1d", "completed_candles":len(aggregated),
-                               "first_candle":aggregated.time.iloc[0].isoformat(),
-                               "last_candle":aggregated.time.iloc[-1].isoformat(),
-                               "method":"COMPLETE_UTC_CALENDAR_BUCKETS_ONLY"}
-            except Exception as exc:
-                errors[name] = str(exc)
+    for name in ("15m", "1d"):
+        try:
+            raw, meta = fetch_timeframe(product_id, name)
+            snapshots[name] = _tf_snapshot(raw, TIMEFRAMES[name]["granularity"])
+            metas[name] = meta
+        except Exception as exc:
+            errors[name] = str(exc)
     required = [n for n in ("1h", "4h", "1d") if n not in snapshots]
     if required:
-        raise TimeframeLoadError(errors, [n for n in TIMEFRAME_ORDER if n in snapshots])
-    snapshots = {name:snapshots[name] for name in TIMEFRAME_ORDER if name in snapshots}
-    metas = {name:metas[name] for name in TIMEFRAME_ORDER if name in metas}
-    errors = {name:errors[name] for name in TIMEFRAME_ORDER if name in errors}
-    return snapshots, {"timeframes":metas, "errors":errors}
+        raise TimeframeLoadError(errors, list(snapshots.keys()))
+    ordered_names = ("15m", "1h", "4h", "1d")
+    snapshots = {name: snapshots[name] for name in ordered_names if name in snapshots}
+    metas = {name: metas[name] for name in ordered_names if name in metas}
+    errors = {name: errors[name] for name in ordered_names if name in errors}
+    return snapshots, {"timeframes": metas, "errors": errors}
 
 
 def analyze(product_id: str, market_row: dict, capital: float, fee: float, slippage: float,
@@ -1078,8 +895,8 @@ def analyze(product_id: str, market_row: dict, capital: float, fee: float, slipp
     market_volume = market_row.get("total_volume", np.nan) if isinstance(market_row, dict) else np.nan
     volume24 = candle_volume24
     grid = calculate_grid(price, lower, upper, atr_pct, capital, fee, slippage, cash_pct, regime["buy_allowed"])
-    weights = {n: TIMEFRAMES[n]["weight"] for n in CORE_TIMEFRAMES if n in tfs}
-    base_score = sum(tfs[n]["score"] * weights[n] for n in weights) / sum(weights.values())
+    weights = {n: TIMEFRAMES[n]["weight"] for n in tfs}
+    base_score = sum(tfs[n]["score"] * weights[n] for n in tfs) / sum(weights.values())
     score = int(round(base_score))
     warnings = []
     if not regime["buy_allowed"]:
@@ -1290,7 +1107,7 @@ def make_scan_table(results: list[dict]) -> pd.DataFrame:
             tf_available = set(r.get("available_timeframes", []))
             row = {"Pair": r.get("symbol"), "Mode": "ERROR", "Score": 0, "Global Rank": np.nan,
                    "Warnings": " | ".join(r.get("warnings", []))}
-            for tf in TIMEFRAME_ORDER:
+            for tf in ("15m", "1h", "4h", "1d"):
                 row[f"{tf} Status"] = "غير متاح" if tf in tf_errors else "متاح" if tf in tf_available else "لم يكتمل التحقق"
                 row[f"{tf} Error"] = tf_errors.get(tf, "")
             rows.append(row)
@@ -1327,61 +1144,6 @@ def fmt(value: Any, digits: int = 2, suffix: str = "") -> str:
     return f"{float(value):,.{digits}f}{suffix}" if valid_number(value) else "N/A"
 
 
-
-def explain_timeframe_ar(name: str, snap: dict) -> str:
-    labels = {"15m":"توقيت الدخول قصير جدًا", "1h":"الزخم قصير الأجل", "4h":"اتجاه متوسط الأجل", "1d":"الاتجاه اليومي العام", "1w":"تأكيد الاتجاه الأسبوعي", "1M":"الاتجاه الشهري طويل الأجل"}
-    parts = [labels.get(name, name) + f": الاتجاه {snap.get('trend','غير متاح')}، درجة الاتجاه {snap.get('score','—')}/100."]
-    rsi, adx = snap.get("rsi"), snap.get("adx")
-    if valid_number(rsi):
-        parts.append("RSI يشير لتشبع بيعي" if rsi < 30 else "RSI يشير لتشبع شرائي" if rsi > 70 else "RSI في نطاق غير متطرف")
-    else:
-        parts.append("RSI غير متاح لعدم كفاية التاريخ")
-    if valid_number(adx):
-        parts.append("ADX اتجاه قوي نسبيًا" if adx >= 25 else "ADX اتجاه في طور التكوّن" if adx >= 20 else "ADX اتجاه ضعيف/غير واضح")
-    else:
-        parts.append("ADX غير متاح لعدم كفاية التاريخ")
-    if valid_number(snap.get("ema20")) and valid_number(snap.get("ema50")):
-        parts.append("EMA20 أعلى EMA50" if snap["ema20"] > snap["ema50"] else "EMA20 أسفل EMA50" if snap["ema20"] < snap["ema50"] else "EMA20 يساوي EMA50 تقريبًا")
-    else:
-        parts.append("مقارنة EMA20/50 غير مكتملة")
-    if not valid_number(snap.get("ema200")):
-        parts.append("EMA200 غير متاح؛ التاريخ المتوفر لا يكفي لـ200 شمعة")
-    else:
-        parts.append("السعر أعلى EMA200" if snap["close"] > snap["ema200"] else "السعر أسفل EMA200")
-    if valid_number(snap.get("macd_hist")):
-        parts.append("زخم MACD موجب" if snap["macd_hist"] > 0 else "زخم MACD سالب" if snap["macd_hist"] < 0 else "زخم MACD محايد")
-    if valid_number(snap.get("atr_pct")):
-        parts.append(f"التذبذب ATR يساوي {snap['atr_pct']:.2f}% من السعر")
-    q = snap.get("quality", {})
-    if q.get("missing", 0):
-        parts.append(f"تنبيه جودة: {q['missing']} فترات مفقودة، التغطية {q.get('coverage',0):.1%}")
-    if name in ("1w", "1M"):
-        parts.append("الفريم مشتق من أيام UTC مكتملة فقط، ولا يؤثر منفردًا على السماح بالشراء")
-    return "؛ ".join(parts) + "."
-
-
-def explain_overall_ar(r: dict) -> str:
-    rg = r.get("regime", {})
-    pieces = [f"النظام العام {rg.get('regime','غير محدد')}",
-              f"توافق الفريمات {rg.get('alignment','غير محدد')} بنسبة {safe_float(rg.get('alignment_ratio'),0)*100:.1f}%",
-              f"قوة الاتجاه {safe_float(rg.get('trend_strength'),0):.1f}/100"]
-    if rg.get("buy_allowed"):
-        pieces.append("شروط السماح بالشراء متحققة وفق قواعد المحرك الحالية")
-    else:
-        pieces.append("الشراء الجديد غير مسموح حاليًا بسبب بوابة التوقيت أو توافق الاتجاه أو جودة البيانات")
-    long_terms = []
-    for n in ("1w", "1M"):
-        snap = r.get("timeframes", {}).get(n)
-        if snap:
-            long_terms.append(f"{n} {snap['trend']}")
-    if long_terms:
-        pieces.append("التأكيد طويل الأجل: " + "، ".join(long_terms))
-    else:
-        pieces.append("التأكيد الأسبوعي/الشهري غير متاح بسبب نقص التاريخ أو عدم اكتمال الفترات")
-    pieces.append("النتيجة تقدير احتمالي وليست ضمانًا لاتجاه السعر أو الربح")
-    return "؛ ".join(pieces) + "."
-
-
 def show_result(r: dict, fee: float, slippage: float) -> None:
     cols = st.columns(4)
     cols[0].metric("MODE", r["mode"])
@@ -1393,13 +1155,11 @@ def show_result(r: dict, fee: float, slippage: float) -> None:
     st.write(f'RSI: {fmt(r["rsi"])} | ADX: {fmt(r["adx"])} | قوة الاتجاه: {fmt(r.get("trend_strength"))}/100 | ATR: {fmt(r["atr_pct"], 2, "%")} | Spread: {fmt(r["spread_pct"], 4, "%")}')
     st.write(f'CMF20: {fmt(r.get("cmf"), 3)} | OBV تغير 20 شمعة: {fmt(r.get("obv_change20_pct"), 2, "%")} | MFI: {fmt(r.get("mfi"), 1)}')
     st.write(f'توافق الفريمات: **{r["regime"]["alignment"]}** ({fmt(r["regime"].get("alignment_ratio", 0)*100, 1, "%")}) | توقيت 15m: **{r["regime"]["timing"]}** | تزامن الطوابع: **{"سليم" if r["regime"].get("timeframes_sync_ok") else "غير سليم"}** | السماح بالشراء: **{"نعم" if r["regime"]["buy_allowed"] else "لا"}**')
-    st.caption("قراءة القرار: النظام STRONG يعني توافقًا صاعدًا أقوى، NORMAL يعني ميلًا إيجابيًا بشروط أقل، WEAK يعني غياب توافق كافٍ، وDANGER يعني وجود مخاطر اتجاه/تذبذب مرتفعة. السماح بالشراء بوابة منفصلة ولا يساوي توصية استثمارية.")
-    st.caption("الدعم منطقة قد يظهر قربها طلب، والمقاومة منطقة قد يظهر قربها عرض؛ هما مناطق احتمالية وليستا مستويات مضمونة للارتداد أو الاختراق.")
     # Always render all configured timeframes in a fixed order. Keep 15m visible
     # even when its download/quality check fails, with the actual failure reason.
     tf_rows = []
     tf_errors = r.get("candle_meta", {}).get("errors", {})
-    for n in TIMEFRAME_ORDER:
+    for n in TIMEFRAME_DISPLAY_ORDER:
         v = r.get("timeframes", {}).get(n)
         if v is None:
             tf_rows.append({"الفريم": n, "الحالة": "غير متاح", "الاتجاه": "—",
@@ -1413,38 +1173,10 @@ def show_result(r: dict, fee: float, slippage: float) -> None:
                         "تغطية": v["quality"]["coverage"], "فجوات": v["quality"]["missing"],
                         "آخر شمعة": v["last_time"], "سبب عدم الإتاحة": v["quality"].get("warning") or "—"})
     st.dataframe(pd.DataFrame(tf_rows), use_container_width=True, hide_index=True)
-    st.subheader("التفسير العربي للفريمات")
-    st.info(explain_overall_ar(r))
-    for name in TIMEFRAME_ORDER:
-        snap = r.get("timeframes", {}).get(name)
-        if snap:
-            with st.expander(f"شرح فريم {name}"):
-                st.write(explain_timeframe_ar(name, snap))
     if "15m" not in r.get("timeframes", {}):
         st.warning("فريم 15m غير متاح؛ لذلك الشراء الجديد محظور. السبب: " + str(tf_errors.get("15m", "غير محدد")))
     elif r["timeframes"]["15m"]["quality"].get("missing", 0) > 0:
-        q15 = r["timeframes"]["15m"]["quality"]
-        st.warning(
-            f"فريم 15m متاح بتحفظ: {q15['missing']} شمعة مفقودة، "
-            f"التغطية {q15['coverage']:.2%}، وأكبر فجوة {q15['max_consecutive_missing']} شموع. "
-            "لم يتم إنشاء شموع أو أسعار بديلة. التحليل ظاهر، لكن إشارة/أوامر الشراء محظورة لأن بيانات التوقيت غير مكتملة."
-        )
-    st.subheader("معاني المؤشرات والنتائج")
-    st.markdown("""
-- **RSI:** أقل من 30 تشبع بيعي، وأعلى من 70 تشبع شرائي؛ لا يكفي وحده لاتخاذ قرار شراء أو بيع.
-- **ADX:** أقل من 20 اتجاه ضعيف، ومن 20 إلى 25 اتجاه يتكوّن، وفوق 25 اتجاه أقوى. اتجاه الحركة يحدده تقاطع +DI و-DI.
-- **MACD Histogram:** موجب يعني زخمًا صاعدًا نسبيًا، وسالب يعني زخمًا هابطًا نسبيًا؛ تغيره أهم من قراءة منفردة.
-- **EMA20/50/200:** متوسطات سعرية؛ ترتيبها وموقع السعر منها يساعدان في قراءة الاتجاه. عدم ظهور قيمة يعني أن عدد الشموع غير كافٍ.
-- **ATR %:** مقياس التذبذب نسبةً للسعر، وليس توقعًا لاتجاه الحركة.
-- **CMF / OBV / MFI:** مؤشرات ضغط سيولة مشتقة من السعر والحجم، وليست سجلًا لتدفقات المؤسسات.
-- **Spread:** الفرق النسبي بين أفضل طلب وأفضل عرض؛ ارتفاعه يزيد تكلفة الدخول والخروج.
-- **Bid/Ask Depth:** قيمة الأوامر الظاهرة قرب السعر؛ قد تتغير أو تُلغى ولا تضمن تنفيذًا.
-- **Book Imbalance:** مقارنة عمق الشراء بعمق البيع؛ قراءة لحظية وليست اتجاهًا مؤكدًا.
-- **POC / VAL / VAH:** مستويات حجم تداول تقديرية موزعة على نطاقات الشموع، وليست حجمًا حقيقيًا لكل سعر.
-- **التردد والتجميع:** إشارات استدلالية من OHLCV؛ لا تثبت تجميعًا مؤسسيًا.
-- **صافي دورة Grid:** تقدير بعد الرسوم والانزلاق وفق المسافة المفترضة؛ ليس عائدًا مضمونًا ولا تنفيذًا فعليًا.
-- **المحاكاة التاريخية:** اختبار مرجعي تقريبي؛ لا يحاكي كل تفاصيل أوامر Grid الحقيقية.
-""")
+        st.warning("فريم 15m به فجوات؛ يظهر في الجدول لكن الشراء الجديد محظور لحين اكتمال الشموع.")
     st.subheader("الدعم والمقاومة")
     zones = []
     for typ, arr in (("دعم", r["structure"]["supports"]), ("مقاومة", r["structure"]["resistances"])):
@@ -1456,33 +1188,17 @@ def show_result(r: dict, fee: float, slippage: float) -> None:
     p = r["structure"]["profile"]
     st.write(f'Volume Profile التقديري — POC: {fmt(p["poc"], 8)} | VAL: {fmt(p["val"], 8)} | VAH: {fmt(p["vah"], 8)}')
     st.caption("Volume Profile يوزع حجم كل شمعة بالتناسب على نطاق Low–High؛ يظل تقديرًا لأن بيانات الصفقات الفعلية عند كل سعر غير متاحة.")
-    if all(valid_number(p.get(k)) for k in ("poc", "val", "vah")):
-        profile_read = ("السعر أعلى منطقة القيمة VAH" if r["price"] > p["vah"] else
-                        "السعر أسفل منطقة القيمة VAL" if r["price"] < p["val"] else
-                        "السعر داخل نطاق القيمة VAL–VAH")
-        st.caption(f"قراءة مستويات الحجم: {profile_read}؛ وPOC هو مستوى أعلى حجم تقديري داخل العينة.")
-    else:
-        st.caption("مستويات POC/VAL/VAH غير متاحة من العينة الحالية.")
     h, ac = r["hesitation"], r["accumulation"]
     c = st.columns(2)
     c[0].metric("تردد السعر", f'{h["score"]}/100', h["status"])
     c[1].metric("اشتباه التجميع", f'{ac["score"]}/100', ac["label"])
     st.caption(f'CMF: {fmt(ac.get("cmf"), 3)} | MFI: {fmt(ac.get("mfi"), 1)} | OBV rising: {ac.get("obv_rising")} | اختراق مؤكد نسبيًا: {ac.get("breakout_confirmed")}')
     st.caption("درجات التردد والتجميع استدلالية من OHLCV ولا تثبت تدفق أوامر المؤسسات.")
-    st.write(("التردد مرتفع نسبيًا؛ السعر يتحرك في نطاق/زخم أقل وضوحًا." if h.get("score",0) >= 55 else "التردد منخفض نسبيًا؛ لا تظهر إشارة انكماش قوية حسب المقياس الحالي.") + " " +
-             ("اشتباه التجميع مرتفع نسبيًا ويحتاج تأكيد اختراق وحجم تداول." if ac.get("score",0) >= 65 else "لا توجد حاليًا درجة اشتباه تجميع مرتفعة حسب مقياس OHLCV."))
     liq = st.columns(4)
     liq[0].metric("عمق Bid داخل 0.5%", f'${r["bid_depth_usd"]:,.0f}')
     liq[1].metric("عمق Ask داخل 0.5%", f'${r["ask_depth_usd"]:,.0f}')
     liq[2].metric("اختلال الدفتر", fmt(r["book_imbalance"], 3))
     liq[3].metric("صافي دورة الشبكة", f'{r["grid"]["net_grid_pct_est"]:.3f}%')
-    imbalance = safe_float(r.get("book_imbalance"))
-    if valid_number(imbalance):
-        book_read = "ميل أوامر ظاهر للشراء" if imbalance > 0.10 else "ميل أوامر ظاهر للبيع" if imbalance < -0.10 else "دفتر الأوامر متوازن نسبيًا"
-    else:
-        book_read = "اختلال دفتر الأوامر غير متاح"
-    spread_read = "السبريد منخفض نسبيًا" if valid_number(r.get("spread_pct")) and r["spread_pct"] <= 0.20 else "السبريد مرتفع نسبيًا" if valid_number(r.get("spread_pct")) else "السبريد غير متاح"
-    st.caption(f"قراءة السيولة اللحظية: {book_read}؛ {spread_read}. العمق المعروض قد يتغير ولا يضمن تنفيذ الأوامر.")
     g = r["grid"]
     st.subheader("الشبكات التكيفية — تقدير نظري")
     c = st.columns(4)
@@ -1492,7 +1208,6 @@ def show_result(r: dict, fee: float, slippage: float) -> None:
     c[3].metric("قيمة البيع", f'${g["sell_order_value_usd"]:.2f}')
     st.write(f'النقد المتاح المفترض: ${g["cash_budget_usd"]:.2f} | مخزون الأصل المفترض: ${g["asset_budget_usd"]:.2f} | كمية مكافئة عند السعر الحالي: {g["asset_units_est"]:.8g}')
     st.caption(g["inventory_assumption"])
-    st.caption(("المسافة التقديرية تغطي الرسوم والانزلاق بهامش حسابي مبدئي." if g["net_grid_pct_est"] > 0.10 else "المسافة التقديرية لا تترك هامشًا كافيًا بعد الرسوم والانزلاق؛ لا تعتبر الشبكة مجدية حسابيًا حاليًا.") + " أوامر الشراء والبيع المعروضة افتراضية ولا تُرسل للمنصة.")
     st.dataframe(pd.DataFrame({"Grid level USD": g["levels"],
                                "Side": ["BUY" if x < r["price"] else "SELL" if x > r["price"] else "CURRENT PRICE — NO ORDER" for x in g["levels"]]}),
                  use_container_width=True, hide_index=True)
@@ -1505,7 +1220,6 @@ def show_result(r: dict, fee: float, slippage: float) -> None:
     bt = backtest_grid_engine(r["dataframe"], fee, slippage, capital=bt_capital, cash_pct=bt_cash_pct)
     st.subheader("محاكاة Grid تاريخية — تنفيذ افتراضي محافظ")
     st.json(bt)
-    st.caption("قراءة الاختبار: النتيجة مرجع Buy & Hold تقريبي على الإغلاق، وليست محاكاة تنفيذ Grid. أقصى تراجع محسوب من أسعار الإغلاق فقط، وقد يختلف عن التراجع داخل الشمعة.")
 
 
 def coin_intelligence(r: dict) -> None:
@@ -1526,7 +1240,7 @@ def coin_intelligence(r: dict) -> None:
     st.json({"CoinGecko ID": market.get("coingecko_id"), "CoinGecko Status": status,
              "Coinbase Pair": r["symbol"], "Current Price USD": r["price"],
              "Support": r["support"], "Resistance": r["resistance"]})
-    for tf in TIMEFRAME_ORDER:
+    for tf in ("15m", "1h", "4h", "1d"):
         snap = r["timeframes"].get(tf)
         if snap is None:
             continue
@@ -1558,7 +1272,7 @@ def main() -> None:
         min_depth = st.number_input("أقل عمق دفتر أوامر داخل 0.5% USD", 1000.0, 1000000.0, 10000.0, 1000.0)
     params = {"capital": capital, "fee": fee, "slippage": slippage, "cash_pct": cash_pct,
               "min_volume": min_volume, "max_spread": max_spread, "min_depth": min_depth}
-    st.info("15m للتوقيت، 1h للزخم، 4h مشتق من 1h، 1d للاتجاه اليومي، و1w/1M للتأكيد طويل الأجل من أيام مكتملة. نقص 15m أو عدم نظافة بياناته يمنع الشراء الجديد.")
+    st.info("15m للتوقيت، 1h للزخم، 4h مشتق من 1h، و1d للاتجاه العام. نقص 15m يمنع الشراء الجديد.")
     tabs = st.tabs(["المسح العالمي", "تحليل زوج يدوي", "Coin Intelligence"])
     with tabs[0]:
         if st.button("ابدأ فحص العملات", type="primary", use_container_width=True):
